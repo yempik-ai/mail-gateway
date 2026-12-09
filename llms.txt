@@ -26,7 +26,8 @@
 - [Contributing](https://github.com/yempik-ai/mail-gateway/blob/main/CONTRIBUTING.md): development setup, quality gates and how to add a provider adapter.
 - [Security policy](https://github.com/yempik-ai/mail-gateway/blob/main/SECURITY.md): how to report a vulnerability privately.
 - [Changelog](https://github.com/yempik-ai/mail-gateway/blob/main/CHANGELOG.md): release notes.
-- [Project page](https://www.yempik.com/mail-gateway): overview from the maintainers.
+- [Project guide (EN)](https://www.yempik.com/en/ai-agent-for-email): overview from the author ([Italian version](https://www.yempik.com/agente-ai-per-le-email)).
+- [Author profile](https://www.yempik.com/raffaele-zarrelli): Raffaele Zarrelli, AI Architect & Founder at Yempik.
 
 ## Optional
 

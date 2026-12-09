@@ -4,7 +4,7 @@
   "name": "Yempik Mail Gateway",
   "description": "An open-source MCP server that puts Gmail, Microsoft 365 and Zoho Mail behind one tool surface for AI agents, with draft-first delivery, per-identity daily send limits, idempotent sends, send reconciliation, audit and a kill switch.",
   "codeRepository": "https://github.com/yempik-ai/mail-gateway",
-  "url": "https://www.yempik.com/mail-gateway",
+  "url": "https://www.yempik.com/en/ai-agent-for-email",
   "license": "https://spdx.org/licenses/MIT",
   "version": "0.1.0",
   "dateCreated": "2026-08-02",
@@ -28,12 +28,18 @@
   "author": [
     {
       "@type": "Person",
+      "@id": "https://www.yempik.com/#person-raffaele-zarrelli",
       "givenName": "Raffaele",
       "familyName": "Zarrelli",
-      "url": "https://raffaelezarrelli.com",
-      "sameAs": "https://github.com/Sarracio",
+      "url": "https://www.yempik.com/raffaele-zarrelli",
+      "sameAs": [
+        "https://raffaelezarrelli.com",
+        "https://github.com/Sarracio",
+        "https://www.linkedin.com/in/raffaele-zarrelli/"
+      ],
       "affiliation": {
         "@type": "Organization",
+        "@id": "https://www.yempik.com/#organization",
         "name": "Yempik",
         "url": "https://www.yempik.com"
       }

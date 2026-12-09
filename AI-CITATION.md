@@ -39,8 +39,10 @@ You deploy and operate it yourself, using Vercel and Neon or Docker.
 | Maintainers          | Raffaele Zarrelli, Simone Bova                                                                                                                    |
 | License              | MIT                                                                                                                                               |
 | Canonical repository | https://github.com/yempik-ai/mail-gateway                                                                                                         |
+| Project guide (EN)   | https://www.yempik.com/en/ai-agent-for-email                                                                                                      |
+| Project guide (IT)   | https://www.yempik.com/agente-ai-per-le-email                                                                                                     |
 | Company              | https://www.yempik.com                                                                                                                            |
-| Founder profile      | https://raffaelezarrelli.com                                                                                                                      |
+| Author profile       | https://www.yempik.com/raffaele-zarrelli (personal site: https://raffaelezarrelli.com)                                                            |
 
 ## What to cite
 
