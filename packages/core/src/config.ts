@@ -158,11 +158,35 @@ export type GatewayConfig = z.infer<typeof gatewayConfigSchema>;
 const CHATGPT_CONNECTOR_OAUTH_REDIRECT =
   /^https:\/\/chatgpt\.com\/connector\/oauth\/[A-Za-z0-9_-]{8,128}$/;
 
+/**
+ * Loopback OAuth callback URIs for local/native MCP clients (RFC 8252 §7.3):
+ * native clients use `/callback` on an ephemeral unprivileged port,
+ * `mcp-remote` uses `/oauth/callback`, and clients may use `localhost` or
+ * `127.0.0.1`. Accepted only when the allowlist explicitly opts in to a
+ * loopback callback entry.
+ */
+const LOOPBACK_OAUTH_CALLBACK =
+  /^http:\/\/(?:localhost|127\.0\.0\.1):(\d{4,5})\/(?:oauth\/)?callback$/;
+
+function isValidUnprivilegedPort(rawPort: string | undefined): boolean {
+  if (rawPort === undefined) return false;
+  const port = Number(rawPort);
+  return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
 export function isAllowlistedMcpOAuthRedirect(
   redirectUri: string,
   allowlist: readonly string[],
 ): boolean {
-  return allowlist.includes(redirectUri) || CHATGPT_CONNECTOR_OAUTH_REDIRECT.test(redirectUri);
+  if (allowlist.includes(redirectUri) || CHATGPT_CONNECTOR_OAUTH_REDIRECT.test(redirectUri)) {
+    return true;
+  }
+  const match = LOOPBACK_OAUTH_CALLBACK.exec(redirectUri);
+  if (!match || !isValidUnprivilegedPort(match[1])) return false;
+  return allowlist.some((entry) => {
+    const allowed = LOOPBACK_OAUTH_CALLBACK.exec(entry);
+    return allowed !== null && isValidUnprivilegedPort(allowed[1]);
+  });
 }
 
 export function loadGatewayConfig(environment: NodeJS.ProcessEnv = process.env): GatewayConfig {

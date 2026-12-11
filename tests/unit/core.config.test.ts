@@ -65,6 +65,30 @@ describe('configuration validation', () => {
     ).toBe(false);
   });
 
+  it('accepts ephemeral loopback ports and /oauth/callback when allowlist includes a loopback callback (RFC 8252)', () => {
+    const allowlist = ['http://localhost:47821/callback'];
+    expect(isAllowlistedMcpOAuthRedirect('http://localhost:47821/oauth/callback', allowlist)).toBe(
+      true,
+    );
+    expect(isAllowlistedMcpOAuthRedirect('http://127.0.0.1:47821/oauth/callback', allowlist)).toBe(
+      true,
+    );
+    expect(isAllowlistedMcpOAuthRedirect('http://127.0.0.1:34728/callback', allowlist)).toBe(true);
+    expect(isAllowlistedMcpOAuthRedirect('http://localhost:52100/oauth/callback', allowlist)).toBe(
+      true,
+    );
+    expect(isAllowlistedMcpOAuthRedirect('http://127.0.0.1:80/callback', allowlist)).toBe(false);
+    expect(isAllowlistedMcpOAuthRedirect('http://127.0.0.1:70000/callback', allowlist)).toBe(false);
+    expect(
+      isAllowlistedMcpOAuthRedirect('http://evil.example:47821/oauth/callback', allowlist),
+    ).toBe(false);
+    expect(
+      isAllowlistedMcpOAuthRedirect('http://127.0.0.1:34728/callback', [
+        'https://claude.ai/api/mcp/auth_callback',
+      ]),
+    ).toBe(false);
+  });
+
   it('derives NODE_ENV from VERCEL_ENV when NODE_ENV is absent', () => {
     const withoutNodeEnv: Record<string, string | undefined> = { ...validEnvironment };
     delete withoutNodeEnv.NODE_ENV;
