@@ -9,6 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 
 ### Fixed
 
+- Local and native MCP clients (such as Claude Code, T3 Code, and `mcp-remote`) can complete OAuth
+  registration over loopback callbacks (`localhost` or `127.0.0.1`, `/callback` or
+  `/oauth/callback`) on any unprivileged ephemeral port (`1024–65535`, RFC 8252 §7.3) whenever
+  `MCP_OAUTH_REDIRECT_ALLOWLIST` includes a loopback callback entry.
 - Grok can connect as a remote MCP client: its OAuth callback
   `https://grok.com/connectors-oauth-exchange-code/` is on the default
   `MCP_OAUTH_REDIRECT_ALLOWLIST`.

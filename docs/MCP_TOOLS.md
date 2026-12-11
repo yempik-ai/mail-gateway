@@ -121,8 +121,11 @@ The default allowed redirect URIs are `https://claude.ai/api/mcp/auth_callback`,
 `https://chatgpt.com/connector_platform_oauth_redirect` and
 `https://grok.com/connectors-oauth-exchange-code/`. Per-connector ChatGPT callbacks
 (`https://chatgpt.com/connector/oauth/{callback_id}`) are accepted without listing them. Add more
-with `MCP_OAUTH_REDIRECT_ALLOWLIST`. A rejected registration writes the offered redirect URIs to the
-`mcp_oauth_register` audit event.
+with `MCP_OAUTH_REDIRECT_ALLOWLIST`. When `MCP_OAUTH_REDIRECT_ALLOWLIST` includes a loopback
+callback entry (for example `http://localhost:47821/callback`), loopback callbacks on `localhost`
+or `127.0.0.1` using `/callback` or `/oauth/callback` on any unprivileged port (`1024–65535`) are
+also accepted per RFC 8252 §7.3 so local/native MCP clients can use ephemeral ports. A rejected
+registration writes the offered redirect URIs to the `mcp_oauth_register` audit event.
 
 In ChatGPT, set the connector URL to `https://mail.example.com/mcp` and Authentication to OAuth.
 In both Claude and ChatGPT, the browser opens the consent page: sign in with the admin password and
