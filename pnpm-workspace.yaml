@@ -12,5 +12,6 @@ injectWorkspacePackages: false
 onlyBuiltDependencies:
   - esbuild
 overrides:
-  # CVE-2026-112942: vitest keeps vite 8.2.0 in the lockfile; force the patched 8.x line.
-  'vite@>=8.0.0 <8.3.3': ^8.3.3
+  'glob@13': ^14.0.6
+  'minimatch@10': ^11.0.8
+  'vite@>=8.0.0 <8.3.7': ^8.3.7
