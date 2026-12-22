@@ -13,6 +13,7 @@ import {
   createGoogleOAuthService,
   createMicrosoftOAuthService,
   createZohoOAuthService,
+  type AccessTokenOptions,
   type OAuthStore,
 } from '@yempik/oauth';
 import type { MailDraftAdapter, MailProviderAdapter } from '@yempik/core';
@@ -25,6 +26,7 @@ interface TokenService {
   getAccessToken(
     mailboxId: string,
     correlationId: string,
+    options?: AccessTokenOptions,
   ): Promise<{ accessToken: string; expiresAt: Date }>;
 }
 
@@ -33,12 +35,12 @@ interface TokenService {
 function withTokenCache(service: TokenService): AccessTokenProvider {
   const cache = new Map<string, { accessToken: string; expiresAt: Date }>();
   return {
-    async getAccessToken(mailboxId, correlationId) {
+    async getAccessToken(mailboxId, correlationId, options) {
       const cached = cache.get(mailboxId);
       if (cached && cached.expiresAt.getTime() - Date.now() > 60_000) {
         return { accessToken: cached.accessToken };
       }
-      const fresh = await service.getAccessToken(mailboxId, correlationId);
+      const fresh = await service.getAccessToken(mailboxId, correlationId, options);
       cache.set(mailboxId, fresh);
       return { accessToken: fresh.accessToken };
     },

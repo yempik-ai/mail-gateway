@@ -1,12 +1,22 @@
 import {
   appendQuotedOriginal,
+  DRAFT_FILE_COPY_DEADLINE_MS,
+  assertAttachmentDownloadSize,
+  assertDraftAttachmentBudget,
+  attachmentNotFound,
+  malformedProviderResponse,
+  readProviderJson,
   GatewayError,
   parseAddressHeader,
   parseHeaderDateIso,
   parseReferences,
   textToHtml,
   type AccessTokenProvider,
+  type DraftAttachmentReference,
+  type DraftAttachmentSummary,
+  type DraftUploadedAttachment,
   type GatewayErrorCode,
+  type InboxChanges,
   type MailDraftAdapter,
   type MailProviderAdapter,
   type NormalizedEmail,
@@ -42,6 +52,20 @@ import {
  */
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * One absolute deadline for everything a send does before its delivery
+ * request: draft read, listing, file copy and token. The draft service stops
+ * waiting for a Zoho send after 45 s. Preparation (25 s) plus the delivery
+ * request (`REQUEST_TIMEOUT_MS`, 15 s) is 40 s, which stays inside that bound.
+ */
+const ZOHO_SEND_PREPARATION_DEADLINE_MS = 25_000;
+/**
+ * Bounds the best-effort removal of the draft copy after Zoho accepted
+ * delivery. Preparation (25 s) plus delivery (15 s) plus cleanup (4 s) is 44 s,
+ * which stays inside the 45 s the draft service waits for a Zoho send, so a
+ * slow delete cannot turn a confirmed send into an unknown one.
+ */
+const ZOHO_SEND_CLEANUP_TIMEOUT_MS = 4_000;
 const DEFAULT_RESULT_LIMIT = 20;
 const MAX_RESULT_LIMIT = 200;
 const DRAFT_MODE = 'draft';
@@ -102,6 +126,23 @@ interface ZohoRequestOptions {
   method?: ZohoMethod;
   body?: unknown;
   notFoundCode?: NotFoundCode;
+  /** The caller's deadline, on top of the per-request timeout. */
+  signal?: AbortSignal | undefined;
+  /**
+   * Set by the event worker (the Inbox scan), whose page becomes a cursor, by
+   * the file listing of a draft, and by the content and header reads of a
+   * send, whose results decide what a send carries: a success body must be
+   * read in full. Every other call reads its body
+   * leniently, exactly as before MCP Events.
+   */
+  eventRead?: boolean;
+  /**
+   * A deadline that holds only until the request is dispatched. It bounds the
+   * token acquisition, and the call is refused with `deliveryNotAttempted`
+   * when the deadline has passed before the request leaves. Once dispatched,
+   * only the per-request timeout bounds the call.
+   */
+  dispatchDeadline?: AbortSignal;
 }
 
 export interface ZohoMessageRef {
@@ -296,6 +337,31 @@ function responseError(
   );
 }
 
+const isIdentifier = (value: unknown): value is string | number =>
+  typeof value === 'string' || typeof value === 'number';
+
+/**
+ * The messages of a validated listing envelope: `data` must be a list whose
+ * entries carry a message id, with text or numeric fields where Zoho
+ * documents them. An Inbox scan commits its position after every page, so a
+ * listing it cannot vouch for fails the read instead of ending the scan.
+ */
+function parseMessageList(payload: unknown, correlationId: string): ZohoMessage[] {
+  const malformed = () =>
+    malformedProviderResponse('Zoho Mail', 'a malformed message listing', correlationId);
+  if (!isRecord(payload) || !Array.isArray(payload.data)) throw malformed();
+  return payload.data.map((entry: unknown) => {
+    if (!isRecord(entry) || !isIdentifier(entry.messageId)) throw malformed();
+    for (const field of ['folderId', 'threadId', 'receivedTime', 'sentDateInGMT'] as const) {
+      if (entry[field] !== undefined && !isIdentifier(entry[field])) throw malformed();
+    }
+    for (const field of ['subject', 'summary', 'fromAddress', 'sender', 'toAddress'] as const) {
+      if (entry[field] !== undefined && typeof entry[field] !== 'string') throw malformed();
+    }
+    return entry;
+  });
+}
+
 function asString(value: string | number | undefined): string | undefined {
   if (value === undefined) return undefined;
   const text = String(value).trim();
@@ -474,13 +540,300 @@ function encodeCursor(start: number): string {
   return Buffer.from(String(start), 'utf8').toString('base64url');
 }
 
+const INBOX_PAGE_SIZE = 50;
+/**
+ * Rows re-read from the previous page. Offsets shift between calls when
+ * messages leave the Inbox; the next page must still contain these rows,
+ * which proves no row fell between the two pages. When they are missing the
+ * scan starts over from the watermark, and the event ledger drops what is
+ * read twice.
+ */
+const INBOX_PAGE_OVERLAP = 10;
+
+/** The newest receivedTime seen and every id seen at exactly that millisecond. */
+export interface ZohoInboxMark {
+  receivedTime: number;
+  messageIds: string[];
+}
+
+/**
+ * Inbox position for `email.received`. `watermark` is what the last complete
+ * scan reached: everything at or before it was read. A scan reads newest
+ * first, one page per call, and only replaces the watermark once it reaches
+ * it, so a burst larger than one call never moves the watermark past mail
+ * still unread. `scan` is the scan in progress: the next offset and the
+ * newest mark it has seen so far.
+ */
+export interface ZohoInboxCursor {
+  watermark: ZohoInboxMark;
+  /** `overlap`: ids of the previous page's last rows, which the next page must contain. */
+  scan?: { start: number; newest: ZohoInboxMark; overlap: string[] };
+}
+
+export function encodeInboxCursor(cursor: ZohoInboxCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+function parseMark(value: unknown): ZohoInboxMark | undefined {
+  if (!isRecord(value)) return undefined;
+  const { receivedTime, messageIds } = value;
+  if (typeof receivedTime !== 'number' || !Number.isSafeInteger(receivedTime) || receivedTime < 0) {
+    return undefined;
+  }
+  if (!Array.isArray(messageIds) || !messageIds.every((id) => typeof id === 'string')) {
+    return undefined;
+  }
+  return { receivedTime, messageIds };
+}
+
+/** Undefined when the value is not a cursor this adapter wrote. */
+export function decodeInboxCursor(value: string): ZohoInboxCursor | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const watermark = parseMark(parsed.watermark);
+  if (watermark === undefined) return undefined;
+  if (parsed.scan === undefined) return { watermark };
+  const scan = parsed.scan;
+  if (!isRecord(scan)) return undefined;
+  const newest = parseMark(scan.newest);
+  const { start, overlap } = scan;
+  if (
+    newest === undefined ||
+    typeof start !== 'number' ||
+    !Number.isSafeInteger(start) ||
+    start < 1
+  ) {
+    return undefined;
+  }
+  // A scan written without its overlap ids cannot prove continuity: start it
+  // again from the top. The watermark, and the backlog behind it, stay.
+  if (overlap === undefined) return { watermark };
+  if (!Array.isArray(overlap) || !overlap.every((id) => typeof id === 'string')) return undefined;
+  return { watermark, scan: { start, newest, overlap } };
+}
+
+/** No Inbox message predates this (2000-01-01 UTC). */
+const EARLIEST_RECEIVED_TIME = Date.UTC(2000, 0, 1);
+/** How far ahead of our clock a provider timestamp may be. */
+const MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The page, once every row has an id and a plausible receivedTime. Both
+ * decide where a scan stops and what the next cursor holds, so a row that
+ * lacks one fails the page instead of being read as time 0.
+ */
+function requireScanRows(page: ZohoMessage[], correlationId: string): ZohoMessage[] {
+  // A receivedTime outside these bounds is no time a message arrived: stored
+  // as a watermark, it would hide every later message.
+  const latest = Date.now() + MAX_CLOCK_SKEW_MS;
+  for (const message of page) {
+    const receivedTime = Number(asString(message.receivedTime));
+    if (
+      asString(message.messageId) === undefined ||
+      !Number.isSafeInteger(receivedTime) ||
+      receivedTime < EARLIEST_RECEIVED_TIME ||
+      receivedTime > latest
+    ) {
+      throw malformedProviderResponse(
+        'Zoho Mail',
+        'an Inbox row without a readable id or receivedTime',
+        correlationId,
+      );
+    }
+  }
+  return page;
+}
+
+function receivedTimeOf(message: ZohoMessage): number {
+  const milliseconds = Number(asString(message.receivedTime));
+  return Number.isSafeInteger(milliseconds) && milliseconds > 0 ? milliseconds : 0;
+}
+
+/** The mark after `messages`, carried forward from `previous` when nothing is newer. */
+function advanceMark(previous: ZohoInboxMark, messages: readonly ZohoMessage[]): ZohoInboxMark {
+  let newest = previous.receivedTime;
+  for (const message of messages) newest = Math.max(newest, receivedTimeOf(message));
+  const atNewest = messages
+    .filter((message) => receivedTimeOf(message) === newest)
+    .flatMap((message) => {
+      const id = asString(message.messageId);
+      return id === undefined ? [] : [id];
+    });
+  const carried = newest === previous.receivedTime ? previous.messageIds : [];
+  return { receivedTime: newest, messageIds: [...new Set([...carried, ...atNewest])] };
+}
+
+/** One entry of the `attachmentinfo` lists (`attachments`, `inline`). */
+interface ZohoAttachmentInfo {
+  attachmentId?: string | number;
+  attachmentName?: string;
+  attachmentSize?: string | number;
+}
+
+/** A file of a mailbox message, as `attachmentinfo` describes it. */
+interface ZohoMessageFile {
+  ref: ZohoMessageRef;
+  attachmentId: string;
+  filename: string;
+  size?: number;
+  inline: boolean;
+}
+
+/** What the upload endpoint returns and the draft and send payloads take back. */
+interface ZohoUploadedAttachment {
+  storeName: string;
+  attachmentPath: string;
+  attachmentName: string;
+}
+
+/** Files uploaded for one draft write, with the summaries the snapshot reports. */
+interface StagedAttachments {
+  uploaded: ZohoUploadedAttachment[];
+  summaries: DraftAttachmentSummary[];
+}
+
+/**
+ * The files of one `attachmentinfo` payload. Zoho lists regular files under
+ * `attachments` and, with `includeInline=true`, embedded parts under `inline`.
+ * A regular entry that is not an object or has no usable id cannot be attached
+ * again, and dropping it would let a send go out without that file, so it
+ * fails the whole parse. Malformed `inline` entries are skipped: no send or
+ * replacement carries them. A payload without a `data` object, or with a list
+ * that is not an array, fails too. Every failure is PROVIDER_UNAVAILABLE: a
+ * send must never go out on a listing it could not read.
+ */
+export function parseZohoAttachmentInfo(
+  payload: unknown,
+  ref: ZohoMessageRef,
+  correlationId: string,
+): ZohoMessageFile[] {
+  if (!isRecord(payload) || !isRecord(payload.data)) {
+    throw malformedProviderResponse(
+      'Zoho Mail',
+      'an attachment listing without data',
+      correlationId,
+    );
+  }
+  const { data } = payload;
+  const files = (list: unknown, inline: boolean): ZohoMessageFile[] => {
+    if (list === undefined) return [];
+    if (!Array.isArray(list)) {
+      throw malformedProviderResponse(
+        'Zoho Mail',
+        'an attachment listing that is not a list',
+        correlationId,
+      );
+    }
+    return (list as unknown[]).flatMap((entry) => {
+      const info: ZohoAttachmentInfo | undefined = isRecord(entry) ? entry : undefined;
+      const attachmentId =
+        info !== undefined && isIdentifier(info.attachmentId)
+          ? asString(info.attachmentId)
+          : undefined;
+      if (info === undefined || attachmentId === undefined) {
+        if (inline) return [];
+        throw malformedProviderResponse(
+          'Zoho Mail',
+          'an attachment entry without an id',
+          correlationId,
+        );
+      }
+      const size = Number(isIdentifier(info.attachmentSize) ? info.attachmentSize : Number.NaN);
+      const filename =
+        typeof info.attachmentName === 'string' && info.attachmentName.trim().length > 0
+          ? decodeZohoText(info.attachmentName.trim())
+          : attachmentId;
+      return [
+        {
+          ref,
+          attachmentId,
+          filename,
+          inline,
+          ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
+        },
+      ];
+    });
+  };
+  return [...files(data.attachments, false), ...files(data.inline, true)];
+}
+
+const MIME_TYPES_BY_EXTENSION: Readonly<Record<string, string>> = {
+  pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  txt: 'text/plain',
+  csv: 'text/csv',
+  html: 'text/html',
+  ics: 'text/calendar',
+  eml: 'message/rfc822',
+  json: 'application/json',
+  xml: 'application/xml',
+  zip: 'application/zip',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  mp3: 'audio/mpeg',
+  mp4: 'video/mp4',
+};
+
+/**
+ * Zoho's attachment metadata carries no MIME type, so it is derived from the
+ * file name; unknown extensions are `application/octet-stream`.
+ */
+export function zohoMimeType(filename: string): string {
+  const extension = /\.([a-z0-9]+)$/iu.exec(filename)?.[1]?.toLowerCase();
+  return (extension && MIME_TYPES_BY_EXTENSION[extension]) ?? 'application/octet-stream';
+}
+
+/**
+ * The same error, marked as raised before the delivery request left the
+ * gateway, so the draft service does not lock the draft in SEND_STATUS_UNKNOWN.
+ * Errors that are not gateway errors become a non-retryable INTERNAL_ERROR
+ * that keeps the original as its cause.
+ */
+function beforeDelivery(error: unknown, correlationId: string): GatewayError {
+  if (!(error instanceof GatewayError)) {
+    return new GatewayError('INTERNAL_ERROR', 'Zoho send preparation failed', {
+      retryable: false,
+      correlationId,
+      deliveryNotAttempted: true,
+      cause: error,
+    });
+  }
+  return new GatewayError(error.code, error.message, {
+    retryable: error.retryable,
+    correlationId: error.correlationId,
+    deliveryNotAttempted: true,
+    ...(error.retryAfterSeconds === undefined
+      ? {}
+      : { retryAfterSeconds: error.retryAfterSeconds }),
+    ...(error.cause === undefined ? {} : { cause: error.cause }),
+  });
+}
+
 function replySubject(subject: string): string {
   return /^re:/iu.test(subject.trim()) ? subject.trim() : `Re: ${subject.trim()}`;
 }
 
 export function createZohoAdapter(
   options: ZohoAdapterOptions,
-): MailProviderAdapter & MailDraftAdapter {
+): MailProviderAdapter &
+  MailDraftAdapter &
+  Required<Pick<MailProviderAdapter, 'listInboxChanges' | 'readAttachment'>> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = `${options.apiBaseUrl.replace(/\/+$/u, '')}/api`;
   const ownAddresses = new Set(
@@ -492,45 +845,108 @@ export function createZohoAdapter(
   let accountIdPromise: Promise<string> | undefined;
   let foldersPromise: Promise<ZohoFolder[]> | undefined;
 
-  async function request<T>(url: URL, requestOptions: ZohoRequestOptions = {}): Promise<T> {
-    const { accessToken } = await options.tokenProvider.getAccessToken(
-      options.mailboxId,
+  function transportError(error: unknown): GatewayError {
+    return gatewayError(
+      isTimeoutError(error) ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE',
+      isTimeoutError(error) ? 'Zoho Mail request timed out' : 'Zoho Mail is unreachable',
       options.correlationId,
+      true,
+      { cause: error },
     );
+  }
+
+  /**
+   * One authorized Zoho call. Returns the response when it is a success and
+   * throws the mapped gateway error otherwise. `wire` carries the body as it
+   * goes on the wire (JSON text or raw file bytes) and how long it may take.
+   * Without `timeoutMs` only the caller's signal bounds the call.
+   */
+  async function send(
+    url: URL,
+    requestOptions: ZohoRequestOptions,
+    wire: { accept: string; contentType?: string; body?: string | ArrayBuffer; timeoutMs?: number },
+  ): Promise<Response> {
+    const { dispatchDeadline } = requestOptions;
+    // A deadline reaches the token provider only when the caller has one.
+    const tokenSignal = requestOptions.signal ?? dispatchDeadline;
+    let accessToken: string;
+    try {
+      ({ accessToken } =
+        tokenSignal === undefined
+          ? await options.tokenProvider.getAccessToken(options.mailboxId, options.correlationId)
+          : await options.tokenProvider.getAccessToken(options.mailboxId, options.correlationId, {
+              signal: tokenSignal,
+            }));
+      // A late token must not dispatch after the service gave up.
+      if (dispatchDeadline?.aborted) {
+        throw gatewayError(
+          'PROVIDER_TIMEOUT',
+          'Zoho Mail request deadline passed before dispatch',
+          options.correlationId,
+          true,
+        );
+      }
+    } catch (error) {
+      if (dispatchDeadline === undefined) throw error;
+      throw beforeDelivery(
+        isTimeoutError(error) ? transportError(error) : error,
+        options.correlationId,
+      );
+    }
 
     let response: Response;
     try {
-      const hasBody = requestOptions.body !== undefined;
       response = await fetchImpl(url, {
         method: requestOptions.method ?? 'GET',
         headers: {
           authorization: `Zoho-oauthtoken ${accessToken}`,
-          accept: 'application/json',
-          ...(hasBody ? { 'content-type': 'application/json' } : {}),
+          accept: wire.accept,
+          ...(wire.contentType === undefined ? {} : { 'content-type': wire.contentType }),
         },
-        ...(hasBody ? { body: JSON.stringify(requestOptions.body) } : {}),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        ...(wire.body === undefined ? {} : { body: wire.body }),
+        signal: AbortSignal.any([
+          ...(wire.timeoutMs === undefined ? [] : [AbortSignal.timeout(wire.timeoutMs)]),
+          ...(requestOptions.signal === undefined ? [] : [requestOptions.signal]),
+        ]),
       });
     } catch (error) {
-      throw gatewayError(
-        isTimeoutError(error) ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE',
-        isTimeoutError(error) ? 'Zoho Mail request timed out' : 'Zoho Mail is unreachable',
+      throw transportError(error);
+    }
+    if (!response.ok) {
+      throw responseError(
+        response,
+        await readJson(response),
         options.correlationId,
-        true,
-        { cause: error },
+        requestOptions.notFoundCode,
       );
     }
+    return response;
+  }
 
-    const payload = await readJson(response);
-    if (!response.ok) {
-      throw responseError(response, payload, options.correlationId, requestOptions.notFoundCode);
-    }
+  async function request<T>(url: URL, requestOptions: ZohoRequestOptions = {}): Promise<T> {
+    const hasBody = requestOptions.body !== undefined;
+    const response = await send(url, requestOptions, {
+      accept: 'application/json',
+      ...(hasBody
+        ? { contentType: 'application/json', body: JSON.stringify(requestOptions.body) }
+        : {}),
+      timeoutMs: REQUEST_TIMEOUT_MS,
+    });
+    // The event worker reads a success body in full or fails: a body cut
+    // off after the headers must never become a committed empty page.
+    const payload =
+      requestOptions.eventRead === true
+        ? await readProviderJson(response, 'Zoho Mail', options.correlationId)
+        : await readJson(response);
     return payload as T;
   }
 
-  async function accountId(): Promise<string> {
+  async function accountId(signal?: AbortSignal): Promise<string> {
     accountIdPromise ??= (async () => {
-      const payload = await request<ZohoEnvelope<ZohoAccount[]>>(new URL(`${apiBase}/accounts`));
+      const payload = await request<ZohoEnvelope<ZohoAccount[]>>(
+        new URL(`${apiBase}/accounts`),
+        signal === undefined ? {} : { signal },
+      );
       const id = asString(payload.data?.[0]?.accountId);
       if (id === undefined) {
         throw gatewayError(
@@ -545,10 +961,11 @@ export function createZohoAdapter(
     return accountIdPromise;
   }
 
-  async function folders(): Promise<ZohoFolder[]> {
+  async function folders(signal?: AbortSignal): Promise<ZohoFolder[]> {
     foldersPromise ??= (async () => {
       const payload = await request<ZohoEnvelope<ZohoFolder[]>>(
-        new URL(`${apiBase}/accounts/${await accountId()}/folders`),
+        new URL(`${apiBase}/accounts/${await accountId(signal)}/folders`),
+        signal === undefined ? {} : { signal },
       );
       return payload.data ?? [];
     })();
@@ -556,10 +973,13 @@ export function createZohoAdapter(
   }
 
   /** Resolves a provider-neutral folder onto a Zoho folder id. */
-  async function folderId(folder: NormalizedSearchQuery['folder']): Promise<string | undefined> {
+  async function folderId(
+    folder: NormalizedSearchQuery['folder'],
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
     if (folder === undefined || folder === 'all') return undefined;
     const wanted = { inbox: 'inbox', sent: 'sent', drafts: 'drafts', archive: 'archive' }[folder];
-    for (const entry of await folders()) {
+    for (const entry of await folders(signal)) {
       const type = entry.folderType?.trim().toLowerCase();
       const name = entry.folderName?.trim().toLowerCase();
       if (type === wanted || name === wanted) return asString(entry.folderId);
@@ -567,8 +987,8 @@ export function createZohoAdapter(
     return undefined;
   }
 
-  async function draftsFolderId(): Promise<string> {
-    const id = await folderId('drafts');
+  async function draftsFolderId(signal?: AbortSignal): Promise<string> {
+    const id = await folderId('drafts', signal);
     if (id === undefined) {
       throw gatewayError(
         'PROVIDER_UNAVAILABLE',
@@ -599,32 +1019,59 @@ export function createZohoAdapter(
     );
   }
 
+  /** `strict` reads the body in full and requires the envelope (a send's reference headers). */
   async function readHeaders(
     ref: ZohoMessageRef,
     notFoundCode: NotFoundCode,
+    signal?: AbortSignal,
+    strict = false,
   ): Promise<Record<string, unknown>> {
-    const url = messagePath(ref, await accountId(), '/header');
+    const url = messagePath(ref, await accountId(signal), '/header');
     url.searchParams.set('raw', 'false');
-    const payload = await request<ZohoEnvelope<{ headerContent?: unknown }>>(url, { notFoundCode });
+    const payload = await request<ZohoEnvelope<{ headerContent?: unknown }>>(url, {
+      notFoundCode,
+      signal,
+      ...(strict ? { eventRead: true } : {}),
+    });
     const headerContent = payload.data?.headerContent;
+    // A send takes its reply headers from here: an absent header map must not
+    // pass for a message that has none (an empty map is a real answer).
+    if (
+      strict &&
+      (!isRecord(payload.data) || !isRecord(headerContent) || Array.isArray(headerContent))
+    ) {
+      throw malformedProviderResponse('Zoho Mail', 'no header data', options.correlationId);
+    }
     return isRecord(headerContent) ? headerContent : {};
   }
 
-  async function readContent(ref: ZohoMessageRef): Promise<string | undefined> {
+  /**
+   * `strict` reads the body in full and requires a string `content`, which may
+   * be empty: a send must not go out with the body of a broken read.
+   */
+  async function readContent(
+    ref: ZohoMessageRef,
+    signal?: AbortSignal,
+    strict = false,
+  ): Promise<string | undefined> {
     const payload = await request<ZohoEnvelope<{ content?: string }>>(
-      messagePath(ref, await accountId(), '/content'),
-      { notFoundCode: 'MESSAGE_NOT_FOUND' },
+      messagePath(ref, await accountId(signal), '/content'),
+      { notFoundCode: 'MESSAGE_NOT_FOUND', signal, ...(strict ? { eventRead: true } : {}) },
     );
+    if (strict && (!isRecord(payload.data) || typeof payload.data.content !== 'string')) {
+      throw malformedProviderResponse('Zoho Mail', 'no message content', options.correlationId);
+    }
     return payload.data?.content;
   }
 
   async function readMessage(
     ref: ZohoMessageRef,
     notFoundCode: NotFoundCode,
+    signal?: AbortSignal,
   ): Promise<ZohoMessage> {
     const payload = await request<ZohoEnvelope<ZohoMessage>>(
-      messagePath(ref, await accountId(), '/details'),
-      { notFoundCode },
+      messagePath(ref, await accountId(signal), '/details'),
+      { notFoundCode, signal },
     );
     const message = payload.data;
     if (!message) {
@@ -634,11 +1081,185 @@ export function createZohoAdapter(
     return decodeZohoMessage({ folderId: ref.folderId, messageId: ref.messageId, ...message });
   }
 
-  async function listMessages(parameters: URLSearchParams): Promise<ZohoMessage[]> {
-    const url = new URL(`${apiBase}/accounts/${await accountId()}/messages/view`);
+  /**
+   * The files of one message. Regular files always; embedded parts only with
+   * `includeInline`. Zoho documents a 400 "Invalid Input" for an unknown
+   * message id on this endpoint, so a 400 means the same as a 404 here.
+   */
+  async function messageFiles(
+    ref: ZohoMessageRef,
+    notFoundCode: NotFoundCode,
+    includeInline: boolean,
+    signal?: AbortSignal,
+  ): Promise<ZohoMessageFile[]> {
+    const url = messagePath(ref, await accountId(signal), '/attachmentinfo');
+    if (includeInline) url.searchParams.set('includeInline', 'true');
+    try {
+      const payload = await request<unknown>(url, { notFoundCode, eventRead: true, signal });
+      return parseZohoAttachmentInfo(payload, ref, options.correlationId);
+    } catch (error) {
+      if (error instanceof GatewayError && error.code === 'INVALID_QUERY') {
+        throw gatewayError(notFoundCode, error.message, options.correlationId, false, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Resolves attachment references onto mailbox files, one `attachmentinfo`
+   * call per distinct message. Inline parts count: `getEmail` lists them too.
+   */
+  async function resolveAttachments(
+    references: readonly DraftAttachmentReference[],
+    signal?: AbortSignal,
+  ): Promise<ZohoMessageFile[]> {
+    const messageIds = [...new Set(references.map((reference) => reference.messageId))];
+    const filesByMessage = new Map(
+      await Promise.all(
+        messageIds.map(
+          async (messageId) =>
+            [
+              messageId,
+              await messageFiles(
+                requireRef(messageId, 'MESSAGE_NOT_FOUND'),
+                'MESSAGE_NOT_FOUND',
+                true,
+                signal,
+              ),
+            ] as const,
+        ),
+      ),
+    );
+    return references.map(({ messageId, attachmentId }) => {
+      const file = filesByMessage
+        .get(messageId)
+        ?.find((candidate) => candidate.attachmentId === attachmentId);
+      if (file === undefined) {
+        throw attachmentNotFound(messageId, attachmentId, options.correlationId);
+      }
+      return file;
+    });
+  }
+
+  /** The raw bytes of one file, within the caller's copy deadline. */
+  async function downloadFile(file: ZohoMessageFile, signal: AbortSignal): Promise<ArrayBuffer> {
+    const response = await send(
+      messagePath(
+        file.ref,
+        await accountId(signal),
+        `/attachments/${encodeURIComponent(file.attachmentId)}`,
+      ),
+      { notFoundCode: 'MESSAGE_NOT_FOUND', signal },
+      { accept: 'application/octet-stream' },
+    );
+    try {
+      return await response.arrayBuffer();
+    } catch (error) {
+      throw transportError(error);
+    }
+  }
+
+  /** Stores bytes with Zoho's raw upload and returns the reference a draft or send takes. */
+  async function uploadFile(
+    filename: string,
+    bytes: ArrayBuffer,
+    signal: AbortSignal,
+  ): Promise<ZohoUploadedAttachment> {
+    const url = new URL(`${apiBase}/accounts/${await accountId(signal)}/messages/attachments`);
+    url.searchParams.set('fileName', filename);
+    const response = await send(
+      url,
+      { method: 'POST', signal },
+      { accept: 'application/json', contentType: 'application/octet-stream', body: bytes },
+    );
+    const payload = await readJson(response);
+    const data = isRecord(payload) && isRecord(payload.data) ? payload.data : {};
+    const { storeName, attachmentPath, attachmentName } = data;
+    if (
+      typeof storeName !== 'string' ||
+      typeof attachmentPath !== 'string' ||
+      typeof attachmentName !== 'string'
+    ) {
+      throw malformedProviderResponse(
+        'Zoho Mail',
+        'an attachment upload without a store reference',
+        options.correlationId,
+      );
+    }
+    return { storeName, attachmentPath, attachmentName };
+  }
+
+  /**
+   * Copies files into Zoho's upload store for one draft write or send. The
+   * budget is checked on the reported sizes before any download, and again on
+   * the real byte counts before any upload, so a refused call writes nothing.
+   * Files move in parallel, and every download and upload of the call shares
+   * one deadline (the caller's, or a fresh copy deadline), so the copy ends
+   * before the draft service stops waiting.
+   */
+  async function stageAttachments(
+    files: readonly ZohoMessageFile[],
+    signal: AbortSignal = AbortSignal.timeout(DRAFT_FILE_COPY_DEADLINE_MS),
+    uploadedFiles: readonly DraftUploadedAttachment[] = [],
+  ): Promise<StagedAttachments | undefined> {
+    if (files.length === 0 && uploadedFiles.length === 0) return undefined;
+    const uploadedBytes = uploadedFiles.reduce((total, file) => total + file.data.byteLength, 0);
+    assertDraftAttachmentBudget(
+      files.reduce((total, file) => total + (file.size ?? 0), uploadedBytes),
+      options.correlationId,
+    );
+    const copies = await Promise.all(
+      files.map(async (file) => ({
+        filename: file.filename,
+        mimeType: zohoMimeType(file.filename),
+        bytes: await downloadFile(file, signal),
+      })),
+    );
+    const localCopies = uploadedFiles.map((file) => {
+      const buffer = new ArrayBuffer(file.data.byteLength);
+      new Uint8Array(buffer).set(file.data);
+      return {
+        filename: file.filename,
+        mimeType: file.mimeType,
+        bytes: buffer,
+      };
+    });
+    const allCopies = [...copies, ...localCopies];
+    assertDraftAttachmentBudget(
+      allCopies.reduce((total, { bytes }) => total + bytes.byteLength, 0),
+      options.correlationId,
+    );
+    return {
+      uploaded: await Promise.all(
+        allCopies.map(({ filename, bytes }) => uploadFile(filename, bytes, signal)),
+      ),
+      summaries: allCopies.map(({ filename, mimeType, bytes }) => ({
+        filename,
+        mimeType,
+        size: bytes.byteLength,
+      })),
+    };
+  }
+
+  /**
+   * A message listing. `eventRead` (the Inbox scan only) reads the body in
+   * full and validates every entry; ordinary listings (search, thread) read
+   * leniently, exactly as before MCP Events.
+   */
+  async function listMessages(
+    parameters: URLSearchParams,
+    eventRead?: { signal: AbortSignal | undefined },
+  ): Promise<ZohoMessage[]> {
+    const url = new URL(`${apiBase}/accounts/${await accountId(eventRead?.signal)}/messages/view`);
     url.search = parameters.toString();
-    const payload = await request<ZohoEnvelope<ZohoMessage[]>>(url);
-    return (payload.data ?? []).map(decodeZohoMessage);
+    if (eventRead === undefined) {
+      const payload = await request<ZohoEnvelope<ZohoMessage[]>>(url);
+      return (payload.data ?? []).map(decodeZohoMessage);
+    }
+    const payload = await request<unknown>(url, { signal: eventRead.signal, eventRead: true });
+    return parseMessageList(payload, options.correlationId).map(decodeZohoMessage);
   }
 
   function draftBody(input: { textBody?: string; htmlBody?: string }): {
@@ -688,6 +1309,8 @@ export function createZohoAdapter(
     replyTo?: string;
     inReplyTo?: string;
     references?: string[];
+    /** Files already in Zoho's upload store, attached to the draft. */
+    files?: StagedAttachments;
   }
 
   async function postDraft(payload: DraftPayload): Promise<ProviderDraftSnapshot> {
@@ -715,6 +1338,7 @@ export function createZohoAdapter(
           ...(payload.references === undefined || payload.references.length === 0
             ? {}
             : { refHeader: payload.references.join(' ') }),
+          ...(payload.files === undefined ? {} : { attachments: payload.files.uploaded }),
         },
       },
     );
@@ -739,12 +1363,61 @@ export function createZohoAdapter(
       ...(payload.inReplyTo === undefined ? {} : { internetMessageId: payload.inReplyTo }),
       subject: payload.subject,
       to: payload.to,
+      ...(payload.cc === undefined || payload.cc.length === 0 ? {} : { cc: payload.cc }),
     };
   }
 
-  async function requireDraftRef(providerDraftId: string): Promise<ZohoMessageRef> {
+  /**
+   * The regular files a draft carries, which a replacement or a delivery must
+   * copy again. `hasAttachment` on the details payload gates the extra call.
+   * A draft that reports files but lists none at all, embedded ones
+   * included, fails retryably: proceeding would send or replace it without
+   * them. Embedded images of an adopted draft are not carried by a send or a
+   * replacement, so a draft with only embedded images proceeds without files.
+   */
+  async function draftFiles(
+    ref: ZohoMessageRef,
+    draft: ZohoMessage,
+    signal?: AbortSignal,
+  ): Promise<ZohoMessageFile[]> {
+    if (!zohoFlag(draft.hasAttachment)) return [];
+    const listed = await messageFiles(ref, 'DRAFT_NOT_FOUND', true, signal);
+    const files = listed.filter((file) => !file.inline);
+    if (listed.length === 0) {
+      throw malformedProviderResponse(
+        'Zoho Mail',
+        'no files for a draft that reports attachments',
+        options.correlationId,
+      );
+    }
+    return files;
+  }
+
+  /** Copies the referenced files and stages uploaded files for a new draft; undefined when there are none. */
+  async function stageReferences(
+    references: readonly DraftAttachmentReference[] | undefined,
+    uploaded: readonly DraftUploadedAttachment[] | undefined,
+  ): Promise<StagedAttachments | undefined> {
+    const refs = references ?? [];
+    const staged = uploaded ?? [];
+    if (refs.length === 0 && staged.length === 0) return undefined;
+    const resolved = refs.length === 0 ? [] : await resolveAttachments(refs);
+    return stageAttachments(resolved, AbortSignal.timeout(DRAFT_FILE_COPY_DEADLINE_MS), staged);
+  }
+
+  /** The snapshot field: the draft's files, only when the call attached some. */
+  function attachmentSummaries(
+    staged: StagedAttachments | undefined,
+  ): Pick<ProviderDraftSnapshot, 'attachments'> {
+    return staged === undefined ? {} : { attachments: staged.summaries };
+  }
+
+  async function requireDraftRef(
+    providerDraftId: string,
+    signal?: AbortSignal,
+  ): Promise<ZohoMessageRef> {
     const ref = requireRef(providerDraftId, 'DRAFT_NOT_FOUND');
-    if (ref.folderId !== (await draftsFolderId())) {
+    if (ref.folderId !== (await draftsFolderId(signal))) {
       throw gatewayError(
         'DRAFT_NOT_FOUND',
         'Zoho message is not in the Drafts folder',
@@ -755,10 +1428,11 @@ export function createZohoAdapter(
     return ref;
   }
 
-  async function deleteRef(ref: ZohoMessageRef): Promise<void> {
-    await request<unknown>(messagePath(ref, await accountId(), ''), {
+  async function deleteRef(ref: ZohoMessageRef, signal?: AbortSignal): Promise<void> {
+    await request<unknown>(messagePath(ref, await accountId(signal), ''), {
       method: 'DELETE',
       notFoundCode: 'DRAFT_NOT_FOUND',
+      signal,
     });
   }
 
@@ -771,6 +1445,7 @@ export function createZohoAdapter(
       parseAddressHeader(message.fromAddress)[0]?.address ??
       parseAddressHeader(headerValue(headers, 'from'))[0]?.address;
     const encoded = encodeMessageRef(ref);
+    const cc = parseAddressHeader(message.ccAddress).map((address) => address.address);
 
     return {
       providerDraftId: encoded,
@@ -780,12 +1455,113 @@ export function createZohoAdapter(
       ...(message.subject === undefined ? {} : { subject: message.subject }),
       ...(from === undefined ? {} : { from }),
       to: parseAddressHeader(message.toAddress).map((address) => address.address),
+      ...(cc.length === 0 ? {} : { cc }),
     };
+  }
+
+  /** One page of the Inbox, newest first. */
+  async function inboxPage(
+    inbox: string,
+    start: number,
+    signal: AbortSignal | undefined,
+  ): Promise<ZohoMessage[]> {
+    return listMessages(
+      new URLSearchParams({
+        folderId: inbox,
+        start: String(start),
+        limit: String(INBOX_PAGE_SIZE),
+        sortBy: 'date',
+        sortorder: 'false',
+      }),
+      { signal },
+    );
   }
 
   return {
     mailboxId: options.mailboxId,
     provider: 'zoho',
+
+    async listInboxChanges(cursor, changeOptions): Promise<InboxChanges> {
+      const signal = changeOptions?.signal;
+      const inbox = await folderId('inbox', signal);
+      if (inbox === undefined) {
+        throw gatewayError(
+          'PROVIDER_UNAVAILABLE',
+          'Zoho mailbox has no Inbox folder',
+          options.correlationId,
+          false,
+        );
+      }
+      const previous = cursor === undefined ? undefined : decodeInboxCursor(cursor);
+      if (previous === undefined) {
+        const newest = requireScanRows(await inboxPage(inbox, 1, signal), options.correlationId);
+        return {
+          messages: [],
+          cursor: encodeInboxCursor({
+            watermark: advanceMark({ receivedTime: 0, messageIds: [] }, newest),
+          }),
+          more: false,
+          reset: cursor === undefined ? 'first_run' : 'cursor_expired',
+        };
+      }
+
+      const { watermark } = previous;
+      const scan = previous.scan ?? { start: 1, newest: watermark, overlap: [] };
+      const seenAtWatermark = new Set(watermark.messageIds);
+      const page = await inboxPage(inbox, scan.start, signal);
+      requireScanRows(page, options.correlationId);
+      const pageIds = page.flatMap((message) => {
+        const id = asString(message.messageId);
+        return id === undefined ? [] : [id];
+      });
+      const fresh: ZohoMessage[] = [];
+      let reachedWatermark = false;
+      for (const message of page) {
+        const receivedTime = receivedTimeOf(message);
+        if (receivedTime < watermark.receivedTime) {
+          reachedWatermark = true;
+          break;
+        }
+        const id = asString(message.messageId);
+        if (
+          receivedTime === watermark.receivedTime &&
+          id !== undefined &&
+          seenAtWatermark.has(id)
+        ) {
+          continue;
+        }
+        fresh.push(message);
+      }
+      const messages = fresh.map((message) =>
+        normalizeZohoMessage({ folderId: inbox, ...message }, options.mailboxId),
+      );
+
+      // Rows left the Inbox between the pages and moved others past the
+      // overlap: something may have been skipped, so scan again from the top.
+      const present = new Set(pageIds);
+      if (!scan.overlap.every((id) => present.has(id))) {
+        return { messages, cursor: encodeInboxCursor({ watermark }), more: true };
+      }
+
+      const newest = advanceMark(scan.newest, fresh);
+      const complete = reachedWatermark || page.length < INBOX_PAGE_SIZE;
+      return {
+        messages,
+        cursor: encodeInboxCursor(
+          complete
+            ? { watermark: newest }
+            : {
+                watermark,
+                scan: {
+                  start: scan.start + INBOX_PAGE_SIZE - INBOX_PAGE_OVERLAP,
+                  newest,
+                  overlap: pageIds.slice(-INBOX_PAGE_OVERLAP),
+                },
+              },
+        ),
+        more: !complete,
+      };
+    },
 
     async verifyConnection() {
       await accountId();
@@ -854,8 +1630,26 @@ export function createZohoAdapter(
       const inReplyTo = headerValue(headers, 'in-reply-to');
       const replyTo = parseAddressHeader(headerValue(headers, 'reply-to'));
       const references = parseReferences(headerValue(headers, 'references'));
-      const htmlBody =
-        readOptions?.includeBody === false ? undefined : ((await readContent(ref)) ?? undefined);
+      const includeBody = readOptions?.includeBody !== false;
+      const [content, files] = await Promise.all([
+        includeBody ? readContent(ref) : undefined,
+        // One extra call, only for a body read of a message that has files.
+        // A failed listing leaves the message readable, without its files.
+        includeBody && normalized.hasAttachments
+          ? messageFiles(ref, 'MESSAGE_NOT_FOUND', true).catch((error: unknown) => {
+              if (error instanceof GatewayError) return undefined;
+              throw error;
+            })
+          : undefined,
+      ]);
+      const htmlBody = content ?? undefined;
+      const attachments = files?.map((file) => ({
+        attachmentId: file.attachmentId,
+        filename: file.filename,
+        mimeType: zohoMimeType(file.filename),
+        inline: file.inline,
+        ...(file.size === undefined ? {} : { size: file.size }),
+      }));
 
       return {
         ...normalized,
@@ -864,6 +1658,7 @@ export function createZohoAdapter(
         ...(internetMessageId === undefined ? {} : { internetMessageId }),
         ...(inReplyTo === undefined ? {} : { inReplyTo }),
         ...(htmlBody === undefined ? {} : { htmlBody }),
+        ...(attachments === undefined ? {} : { attachments }),
       };
     },
 
@@ -891,15 +1686,36 @@ export function createZohoAdapter(
       );
     },
 
+    /** The bytes of one file of a message, refused over the download size limit. */
+    async readAttachment(reference, { signal }) {
+      const [file] = await resolveAttachments([reference], signal);
+      if (file === undefined) {
+        throw attachmentNotFound(
+          reference.messageId,
+          reference.attachmentId,
+          options.correlationId,
+        );
+      }
+      if (file.size !== undefined) {
+        assertAttachmentDownloadSize(file.size, options.correlationId);
+      }
+      const data = new Uint8Array(await downloadFile(file, signal));
+      assertAttachmentDownloadSize(data.byteLength, options.correlationId);
+      return { filename: file.filename, mimeType: zohoMimeType(file.filename), data };
+    },
+
     async createDraft(input: ProviderDraftInput) {
-      return postDraft({
+      const files = await stageReferences(input.attachments, input.uploadedAttachments);
+      const snapshot = await postDraft({
         to: input.to,
         ...(input.from === undefined ? {} : { from: input.from }),
         subject: input.subject,
         ...draftBody(input),
         ...(input.cc === undefined ? {} : { cc: input.cc }),
         ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
+        ...(files === undefined ? {} : { files }),
       });
+      return { ...snapshot, ...attachmentSummaries(files) };
     },
 
     async createReplyDraft(input: ProviderReplyDraftInput) {
@@ -941,20 +1757,24 @@ export function createZohoAdapter(
       const quotes =
         input.quoteOriginal !== false &&
         (input.textBody !== undefined || input.htmlBody !== undefined);
-      return postDraft({
+      const body = quotes
+        ? await quotedDraftBody(input, ref, headers, input.quoteTimeZone)
+        : draftBody(input);
+      const files = await stageReferences(input.attachments, input.uploadedAttachments);
+      const snapshot = await postDraft({
         to: recipients,
         ...(input.from === undefined ? {} : { from: input.from }),
         subject: replySubject(headerValue(headers, 'subject') ?? ''),
-        ...(quotes
-          ? await quotedDraftBody(input, ref, headers, input.quoteTimeZone)
-          : draftBody(input)),
+        ...body,
         ...(sourceMessageId === undefined
           ? {}
           : {
               inReplyTo: sourceMessageId,
               references: [...sourceReferences, sourceMessageId],
             }),
+        ...(files === undefined ? {} : { files }),
       });
+      return { ...snapshot, ...attachmentSummaries(files) };
     },
 
     async updateDraft(providerDraftId: string, update: ProviderDraftUpdate) {
@@ -981,8 +1801,26 @@ export function createZohoAdapter(
         body = draftBody(update);
       }
 
-      const cc = parseAddressHeader(current.ccAddress).map((address) => address.address);
+      // The replacement carries the cc of the draft unless the update replaces it.
+      const cc =
+        update.cc ?? parseAddressHeader(current.ccAddress).map((address) => address.address);
       const inReplyTo = headerValue(headers, 'in-reply-to');
+
+      // The replacement is a new message, so it carries the draft's own files
+      // forward (copied again) next to the added ones. Embedded parts belong
+      // to the old body's HTML and are not carried.
+      const added = update.addAttachments ?? [];
+      const addedUploaded = update.addUploadedAttachments ?? [];
+      const addingAny = added.length > 0 || addedUploaded.length > 0;
+      const [kept, adding] = await Promise.all([
+        draftFiles(ref, current),
+        added.length === 0 ? [] : resolveAttachments(added),
+      ]);
+      const files = await stageAttachments(
+        [...kept, ...adding],
+        AbortSignal.timeout(DRAFT_FILE_COPY_DEADLINE_MS),
+        addedUploaded,
+      );
 
       // Zoho cannot edit a draft in place. The replacement is written before
       // the previous draft is removed, so a failure here leaves the original
@@ -1000,9 +1838,10 @@ export function createZohoAdapter(
         ...(inReplyTo === undefined
           ? {}
           : { inReplyTo, references: parseReferences(headerValue(headers, 'references')) }),
+        ...(files === undefined ? {} : { files }),
       });
       await deleteRef(ref);
-      return replacement;
+      return { ...replacement, ...(!addingAny ? {} : attachmentSummaries(files)) };
     },
 
     async getDraft(providerDraftId: string) {
@@ -1014,48 +1853,67 @@ export function createZohoAdapter(
     },
 
     async sendDraft(providerDraftId: string): Promise<ProviderSendReceipt> {
-      const ref = await requireDraftRef(providerDraftId);
-      const [message, headers, content] = await Promise.all([
-        readMessage(ref, 'DRAFT_NOT_FOUND'),
-        readHeaders(ref, 'DRAFT_NOT_FOUND'),
-        readContent(ref),
-      ]);
-      const to = parseAddressHeader(message.toAddress).map((entry) => entry.address);
-      if (to.length === 0) {
-        throw gatewayError(
-          'INVALID_RECIPIENT',
-          'Zoho draft has no valid recipient',
-          options.correlationId,
-          false,
-        );
+      // Everything up to the delivery request is preparation: a failure here
+      // proves nothing was delivered, and says so. One absolute deadline bounds
+      // every preparation request, and the delivery request may not dispatch
+      // after it. Delivery then takes only its own 15 s timeout, so preparation
+      // (25 s) plus delivery (15 s) stays inside the 45 s the draft service
+      // waits for a Zoho send.
+      const signal = AbortSignal.timeout(ZOHO_SEND_PREPARATION_DEADLINE_MS);
+      let account: string;
+      let ref: ZohoMessageRef;
+      let delivery: Record<string, unknown>;
+      try {
+        ref = await requireDraftRef(providerDraftId, signal);
+        const [message, headers, content] = await Promise.all([
+          readMessage(ref, 'DRAFT_NOT_FOUND', signal),
+          readHeaders(ref, 'DRAFT_NOT_FOUND', signal, true),
+          readContent(ref, signal, true),
+        ]);
+        const to = parseAddressHeader(message.toAddress).map((entry) => entry.address);
+        if (to.length === 0) {
+          throw gatewayError(
+            'INVALID_RECIPIENT',
+            'Zoho draft has no valid recipient',
+            options.correlationId,
+            false,
+          );
+        }
+        const from =
+          parseAddressHeader(message.fromAddress)[0]?.address ??
+          parseAddressHeader(headerValue(headers, 'from'))[0]?.address ??
+          options.emailAddress;
+        const cc = parseAddressHeader(message.ccAddress).map((entry) => entry.address);
+        const inReplyTo = headerValue(headers, 'in-reply-to');
+        const references = parseReferences(headerValue(headers, 'references'));
+        // The sent message is a new message: it carries exactly the draft's files,
+        // copied again, because Zoho cannot reference a draft's stored files.
+        const files = await stageAttachments(await draftFiles(ref, message, signal), signal);
+        account = await accountId(signal);
+        delivery = {
+          fromAddress: from,
+          toAddress: to.join(','),
+          ...(cc.length === 0 ? {} : { ccAddress: cc.join(',') }),
+          subject: message.subject ?? '',
+          content: content ?? '',
+          mailFormat: message.mailFormat?.toLowerCase() === 'plaintext' ? 'plaintext' : 'html',
+          ...(inReplyTo === undefined ? {} : { inReplyTo }),
+          ...(references.length === 0 ? {} : { refHeader: references.join(' ') }),
+          ...(files === undefined ? {} : { attachments: files.uploaded }),
+        };
+      } catch (error) {
+        throw beforeDelivery(error, options.correlationId);
       }
-      const from =
-        parseAddressHeader(message.fromAddress)[0]?.address ??
-        parseAddressHeader(headerValue(headers, 'from'))[0]?.address ??
-        options.emailAddress;
-      const cc = parseAddressHeader(message.ccAddress).map((entry) => entry.address);
-      const inReplyTo = headerValue(headers, 'in-reply-to');
-      const references = parseReferences(headerValue(headers, 'references'));
       const sent = await request<ZohoEnvelope<ZohoMessage>>(
-        new URL(`${apiBase}/accounts/${await accountId()}/messages`),
-        {
-          method: 'POST',
-          body: {
-            fromAddress: from,
-            toAddress: to.join(','),
-            ...(cc.length === 0 ? {} : { ccAddress: cc.join(',') }),
-            subject: message.subject ?? '',
-            content: content ?? '',
-            mailFormat: message.mailFormat?.toLowerCase() === 'plaintext' ? 'plaintext' : 'html',
-            ...(inReplyTo === undefined ? {} : { inReplyTo }),
-            ...(references.length === 0 ? {} : { refHeader: references.join(' ') }),
-          },
-        },
+        new URL(`${apiBase}/accounts/${account}/messages`),
+        { method: 'POST', body: delivery, dispatchDeadline: signal },
       );
 
       // Sending above is the irreversible operation. A cleanup failure must
       // not turn it into a retryable failure and risk a duplicate delivery.
-      await deleteRef(ref).catch(() => undefined);
+      await deleteRef(ref, AbortSignal.timeout(ZOHO_SEND_CLEANUP_TIMEOUT_MS)).catch(
+        () => undefined,
+      );
       const providerMessageId = asString(sent.data?.messageId);
       const threadId = asString(sent.data?.threadId);
       return {

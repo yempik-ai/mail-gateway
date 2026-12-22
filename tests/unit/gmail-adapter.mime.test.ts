@@ -21,6 +21,36 @@ function decodeQuotedPrintable(value: string): string {
 }
 
 describe('buildMimeMessage', () => {
+  it('folds a long cc list after commas and keeps a short one on one line', () => {
+    const cc = Array.from(
+      { length: 10 },
+      (_value, index) => `a-rather-long-mailbox-name-${index}@a-long-subdomain.example.com`,
+    );
+    const mime = buildMimeMessage({
+      to: ['alice@example.com'],
+      cc,
+      subject: 'Copy',
+      textBody: 'Body',
+    });
+
+    const headers = mime.slice(0, mime.indexOf('\r\n\r\n'));
+    const ccHeader = /^Cc:.*(?:\r\n[ \t].*)*/mu.exec(headers)?.[0] ?? '';
+    const lines = ccHeader.split('\r\n');
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(78);
+    // Unfolded, the header is the plain comma-separated list again.
+    expect(ccHeader.replace(/\r\n /gu, ' ')).toBe(`Cc: ${cc.join(', ')}`);
+    expect(headers).toContain('To: alice@example.com\r\n');
+
+    const short = buildMimeMessage({
+      to: ['alice@example.com'],
+      cc: ['bob@example.com', 'carol@example.com'],
+      subject: 'Copy',
+      textBody: 'Body',
+    });
+    expect(short).toContain('Cc: bob@example.com, carol@example.com\r\n');
+  });
+
   it('builds a plain-text UTF-8 message', () => {
     const mime = buildMimeMessage({
       to: ['alice@example.com'],

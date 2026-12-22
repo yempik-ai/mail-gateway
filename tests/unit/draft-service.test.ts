@@ -326,6 +326,8 @@ interface AdapterBehaviour {
   snapshot?: Partial<ProviderDraftSnapshot>;
   /** Extra fields the adapter reports on updateDraft (e.g. quoteRebuilt). */
   updateSnapshot?: Partial<ProviderDraftSnapshot>;
+  /** Extra fields the adapter reports on getDraft (e.g. the draft's to and cc). */
+  getSnapshot?: Partial<ProviderDraftSnapshot>;
 }
 
 interface AdapterCalls {
@@ -406,7 +408,7 @@ function createAdapters(behaviour: Record<string, AdapterBehaviour> = {}): FakeA
       getDraft(providerDraftId) {
         seen.get.push(providerDraftId);
         return config.getDraftFail === undefined
-          ? Promise.resolve({ providerDraftId })
+          ? Promise.resolve({ ...config.getSnapshot, providerDraftId })
           : Promise.reject(config.getDraftFail);
       },
       getDraftByMessageId(providerMessageId) {
@@ -1145,6 +1147,197 @@ describe('createReplyDraft', () => {
   });
 });
 
+describe('cc recipients', () => {
+  it('trims cc, drops repeats and the to address, and reports the cc the provider holds', async () => {
+    const { store, state } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters({ 'mb-a': { snapshot: { cc: ['Anna@example.com'] } } });
+    const result = await service(store, adapters.factory).createOutreachDrafts(
+      batch(1, {
+        drafts: [
+          entry('p1@example.com', {
+            cc: [' Anna@example.com ', 'anna@EXAMPLE.com', 'P1@example.com', 'bo@example.com'],
+          }),
+        ],
+      }),
+    );
+
+    expect(adapters.calls['mb-a']?.create[0]).toMatchObject({
+      to: ['p1@example.com'],
+      cc: ['Anna@example.com', 'bo@example.com'],
+    });
+    expect(result.results[0]).toMatchObject({ status: 'created', cc: ['Anna@example.com'] });
+    // cc is not a draft of its own: one row, one unit of the daily usage.
+    expect(state.drafts).toHaveLength(1);
+    expect(state.usage).toEqual({ 'mb-a': 1 });
+  });
+
+  it('fails only the entry whose cc holds an invalid address, naming it, before any claim', async () => {
+    const { store, state } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters();
+    const result = await service(store, adapters.factory).createOutreachDrafts(
+      batch(2, {
+        drafts: [
+          entry('p1@example.com', { cc: ['ok@example.com', 'not-an-address'] }),
+          entry('p2@example.com'),
+        ],
+      }),
+    );
+
+    expect(result.results[0]).toMatchObject({
+      status: 'failed',
+      errorCode: 'INVALID_RECIPIENT',
+      errorMessage: 'cc address "not-an-address" is not a valid email address',
+    });
+    expect(result.results[1]?.status).toBe('created');
+    expect(adapters.calls['mb-a']?.create.map((input) => input.to)).toEqual([['p2@example.com']]);
+    expect(state.drafts.map((draft) => draft.normalizedRecipientEmail)).toEqual(['p2@example.com']);
+  });
+
+  it('refuses more than 10 distinct cc addresses', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters();
+    const cc = Array.from({ length: 11 }, (_value, index) => `c${index}@example.com`);
+    const result = await service(store, adapters.factory).createOutreachDrafts(
+      batch(1, { drafts: [entry('p1@example.com', { cc })] }),
+    );
+    expect(result.results[0]).toMatchObject({ status: 'failed', errorCode: 'INVALID_RECIPIENT' });
+    expect(adapters.calls['mb-a']).toBeUndefined();
+  });
+
+  it('answers a retry with a different cc as a duplicate, like a retry with a different body', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters();
+    const drafts = service(store, adapters.factory);
+    await drafts.createOutreachDrafts(batch(1, { drafts: [entry('p1@example.com')] }));
+    const retry = await drafts.createOutreachDrafts(
+      batch(1, { drafts: [entry('p1@example.com', { cc: ['anna@example.com'] })] }),
+    );
+
+    expect(retry.results[0]).toMatchObject({ status: 'duplicate', duplicatePrevented: true });
+    expect(adapters.calls['mb-a']?.create).toHaveLength(1);
+  });
+
+  async function outreachDraft(behaviour: AdapterBehaviour = {}) {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters({ 'mb-a': behaviour });
+    const drafts = service(store, adapters.factory);
+    const created = await drafts.createOutreachDrafts(batch(1));
+    return { adapters, drafts, internalDraftId: created.results[0]?.internalDraftId ?? '' };
+  }
+
+  it('replaces, clears or keeps the cc of a draft on update', async () => {
+    const { adapters, drafts, internalDraftId } = await outreachDraft({
+      updateSnapshot: { cc: ['anna@example.com'] },
+      getSnapshot: { to: ['p1@example.com'] },
+    });
+
+    const replaced = await drafts.updateOutreachDraft({
+      internalDraftId,
+      cc: ['anna@example.com', 'P1@Example.com'],
+    });
+    await drafts.updateOutreachDraft({ internalDraftId, cc: [] });
+    await drafts.updateOutreachDraft({ internalDraftId, body: 'New body' });
+
+    const updates = adapters.calls['mb-a']?.update.map((call) => call.update) ?? [];
+    // The provider draft's current `to` never lands in cc.
+    expect(updates[0]).toEqual({ cc: ['anna@example.com'] });
+    expect(updates[1]).toEqual({ cc: [] });
+    expect(updates[2]).not.toHaveProperty('cc');
+    expect(replaced.cc).toEqual(['anna@example.com']);
+    // One provider read, for the update that sets addresses; clearing needs none.
+    expect(adapters.calls['mb-a']?.get).toHaveLength(1);
+  });
+
+  it('refuses an update with an invalid cc address before any provider call', async () => {
+    const { adapters, drafts, internalDraftId } = await outreachDraft();
+    const error = await captureError(
+      drafts.updateOutreachDraft({ internalDraftId, cc: ['anna@example.com', 'nope'] }),
+    );
+    expectCode(error, 'INVALID_RECIPIENT');
+    expect(error.message).toContain('"nope"');
+    expect(adapters.calls['mb-a']?.update).toEqual([]);
+  });
+
+  it('refuses an address that would break an address header', async () => {
+    const { adapters, drafts, internalDraftId } = await outreachDraft();
+    for (const address of ['a"b@example.com', 'foo,bar@example.com', '<anna@example.com>']) {
+      const error = await captureError(
+        drafts.updateOutreachDraft({ internalDraftId, cc: [address] }),
+      );
+      expectCode(error, 'INVALID_RECIPIENT');
+    }
+    expectCode(
+      await captureError(drafts.updateOutreachDraft({ internalDraftId, to: 'a@example.com,b' })),
+      'INVALID_RECIPIENT',
+    );
+    expect(adapters.calls['mb-a']?.update).toEqual([]);
+  });
+
+  it('compares cc with a `to` given in the same update, without a provider read', async () => {
+    const { adapters, drafts, internalDraftId } = await outreachDraft();
+
+    await drafts.updateOutreachDraft({
+      internalDraftId,
+      to: 'alex@example.com',
+      cc: ['Alex@example.com', 'bo@example.com'],
+    });
+
+    expect(adapters.calls['mb-a']?.get).toEqual([]);
+    expect(adapters.calls['mb-a']?.update[0]?.update).toEqual({
+      to: ['alex@example.com'],
+      cc: ['bo@example.com'],
+    });
+  });
+
+  it('changes nothing when the draft cannot be read to compare its to', async () => {
+    const { adapters, drafts, internalDraftId } = await outreachDraft({
+      getDraftFail: new GatewayError('PROVIDER_UNAVAILABLE', 'down', {
+        retryable: true,
+        correlationId: CORRELATION_ID,
+      }),
+    });
+
+    const error = await captureError(
+      drafts.updateOutreachDraft({ internalDraftId, cc: ['anna@example.com'] }),
+    );
+
+    expectCode(error, 'PROVIDER_UNAVAILABLE');
+    expect(adapters.calls['mb-a']?.update).toEqual([]);
+  });
+
+  it('sets the cc of a reply draft without repeating any of its to addresses', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters({
+      'mb-a': { getSnapshot: { to: ['client@example.com', 'Team@example.com'] } },
+    });
+    const drafts = service(store, adapters.factory);
+    const reply = await drafts.createReplyDraft({
+      mailboxId: 'mb-a',
+      sourceMessageId: 'message-9',
+      replyMode: 'reply',
+      textBody: 'Thanks!',
+    });
+
+    await drafts.updateOutreachDraft({
+      internalDraftId: reply.internalDraftId ?? '',
+      cc: ['team@example.com', 'boss@example.com'],
+    });
+
+    expect(adapters.calls['mb-a']?.get).toEqual(['mb-a-draft-1']);
+    expect(adapters.calls['mb-a']?.update[0]?.update).toEqual({ cc: ['boss@example.com'] });
+  });
+
+  it('reports the cc the live provider check returns in get_draft_status', async () => {
+    const { drafts, internalDraftId } = await outreachDraft({
+      getSnapshot: { cc: ['anna@example.com'] },
+    });
+    expect(await drafts.getDraftStatus({ internalDraftId })).toMatchObject({
+      stillExists: true,
+      cc: ['anna@example.com'],
+    });
+  });
+});
+
 describe('update, delete, list and status', () => {
   async function seeded() {
     const fake = createFakeStore([mailbox({ id: 'mb-a' })]);
@@ -1448,6 +1641,19 @@ describe('autonomous draft delivery', () => {
     expect(state.sentUsage).toEqual({ 'mb-a': 0 });
   });
 
+  it('treats a timeout raised before the delivery request as definitive', async () => {
+    const failure = new GatewayError('PROVIDER_TIMEOUT', 'Copying the files timed out', {
+      retryable: true,
+      correlationId: CORRELATION_ID,
+      deliveryNotAttempted: true,
+    });
+    const { drafts, internalDraftId, state } = await seeded({ 'mb-a': { sendFail: failure } });
+
+    expectCode(await captureError(drafts.sendDraft({ internalDraftId })), 'PROVIDER_TIMEOUT');
+    expect(state.drafts[0]).toMatchObject({ status: 'created', lastErrorCode: 'PROVIDER_TIMEOUT' });
+    expect(state.sentUsage).toEqual({ 'mb-a': 0 });
+  });
+
   it('blocks retries when a timeout leaves provider acceptance uncertain', async () => {
     const failure = new GatewayError('PROVIDER_TIMEOUT', 'Timed out after submit', {
       retryable: true,
@@ -1687,7 +1893,7 @@ describe('reconciling an uncertain send', () => {
     expect(adapters.calls['mb-a']?.get).toEqual([]);
   });
 
-  it('admits a sending claim only once it is older than two provider timeouts', async () => {
+  it('admits a sending claim only once it is older than two of its longest send bounds', async () => {
     const fake = createFakeStore([mailbox({ id: 'mb-a' })]);
     const adapters = createAdapters({ 'mb-a': { sendFail: AMBIGUOUS } });
     const drafts = service(fake.store, adapters.factory);
@@ -1699,13 +1905,13 @@ describe('reconciling an uncertain send', () => {
     row.status = 'sending';
     row.updatedAt = CLOCK;
 
-    const fresh = service(fake.store, adapters.factory, () => new Date('2026-08-07T09:00:39.000Z'));
+    const fresh = service(fake.store, adapters.factory, () => new Date('2026-08-07T09:01:29.000Z'));
     expectCode(await captureError(fresh.reconcileDraftSend({ internalDraftId })), 'INVALID_QUERY');
 
     const fresherStatus = await fresh.getDraftStatus({ internalDraftId });
     expect(fresherStatus.reconciliationHint).toBeUndefined();
 
-    const stale = service(fake.store, adapters.factory, () => new Date('2026-08-07T09:00:41.000Z'));
+    const stale = service(fake.store, adapters.factory, () => new Date('2026-08-07T09:01:31.000Z'));
     await expect(stale.reconcileDraftSend({ internalDraftId })).resolves.toMatchObject({
       outcome: 'not_sent',
       status: 'created',
@@ -2341,5 +2547,99 @@ describe('draft bodies, signatures and quoted replies', () => {
       fromDisplayName: 'Sam Taylor',
     });
     expect(state.drafts[0]?.sendingIdentityEmail).toBe('mb-a@example.com');
+  });
+});
+
+describe('draft attachments', () => {
+  const pdf = { messageId: 'message-9', attachmentId: '2' };
+
+  it('passes deduplicated file references to the reply and returns the attached files', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const attached = [{ filename: 'invoice.pdf', mimeType: 'application/pdf', size: 1200 }];
+    const adapters = createAdapters({ 'mb-a': { snapshot: { attachments: attached } } });
+
+    const result = await service(store, adapters.factory).createReplyDraft({
+      mailboxId: 'mb-a',
+      sourceMessageId: 'message-9',
+      replyMode: 'reply',
+      body: 'Here is the invoice again.',
+      attachments: [pdf, { messageId: ' message-9 ', attachmentId: '2 ' }],
+    });
+
+    expect(adapters.calls['mb-a']?.reply[0]?.attachments).toEqual([pdf]);
+    expect(result.attachments).toEqual(attached);
+  });
+
+  it('keys a reply with files apart from the same reply without them', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const drafts = service(store, createAdapters().factory);
+    const reply = {
+      mailboxId: 'mb-a',
+      sourceMessageId: 'message-9',
+      replyMode: 'reply',
+      body: 'Hi',
+    } as const;
+
+    const plain = await drafts.createReplyDraft(reply);
+    const withFile = await drafts.createReplyDraft({ ...reply, attachments: [pdf] });
+
+    expect(withFile.status).toBe('created');
+    expect(withFile.internalDraftId).not.toBe(plain.internalDraftId);
+  });
+
+  it('never gives a reply with files the key of a reply whose body spells the references', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const drafts = service(store, createAdapters().factory);
+    const base = { mailboxId: 'mb-a', sourceMessageId: 'source', replyMode: 'reply' } as const;
+
+    const plain = await drafts.createReplyDraft({ ...base, textBody: 'Hi\0source\x001' });
+    const withFile = await drafts.createReplyDraft({
+      ...base,
+      textBody: 'Hi',
+      attachments: [{ messageId: 'source', attachmentId: '1' }],
+    });
+
+    expect(withFile.status).toBe('created');
+    expect(withFile.internalDraftId).not.toBe(plain.internalDraftId);
+  });
+
+  it('refuses more files than one call may attach before touching the provider', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters();
+    const attachments = Array.from({ length: 11 }, (_, index) => ({
+      messageId: 'message-9',
+      attachmentId: String(index),
+    }));
+
+    expectCode(
+      await captureError(
+        service(store, adapters.factory).createReplyDraft({
+          mailboxId: 'mb-a',
+          sourceMessageId: 'message-9',
+          replyMode: 'reply',
+          body: 'Too many',
+          attachments,
+        }),
+      ),
+      'INVALID_QUERY',
+    );
+    expect(adapters.calls['mb-a']).toBeUndefined();
+  });
+
+  it('accepts an update that only adds files', async () => {
+    const { store } = createFakeStore([mailbox({ id: 'mb-a' })]);
+    const adapters = createAdapters({
+      'mb-a': {
+        updateSnapshot: { attachments: [{ filename: 'a.pdf', mimeType: 'application/pdf' }] },
+      },
+    });
+    const drafts = service(store, adapters.factory);
+    const created = await drafts.createOutreachDrafts(batch(1));
+    const internalDraftId = created.results[0]?.internalDraftId ?? '';
+
+    const summary = await drafts.updateOutreachDraft({ internalDraftId, addAttachments: [pdf] });
+
+    expect(adapters.calls['mb-a']?.update[0]?.update).toEqual({ addAttachments: [pdf] });
+    expect(summary.attachments).toEqual([{ filename: 'a.pdf', mimeType: 'application/pdf' }]);
   });
 });

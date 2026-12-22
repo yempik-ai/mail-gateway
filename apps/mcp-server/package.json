@@ -11,7 +11,7 @@
     "start": "NODE_OPTIONS=--max-http-header-size=65536 node dist/index.js",
     "typecheck": "tsc -b tsconfig.json --pretty false",
     "lint": "eslint src",
-    "test": "vitest run --root ../.. --passWithNoTests tests/unit/mcp-server.admin-auth.test.ts tests/unit/mcp-server.oauth-pkce.test.ts tests/unit/mcp-server.tools.test.ts tests/unit/mail-search.test.ts tests/unit/mail-body-shaping.test.ts tests/unit/draft-service.test.ts tests/unit/reply-matching.test.ts tests/security/admin-dashboard.security.test.ts tests/unit/signature-store.test.ts tests/unit/mcp-server.http.test.ts tests/unit/mcp-server.hardening.test.ts tests/security/http-hardening.security.test.ts tests/security/mcp-oauth-consent.security.test.ts tests/unit/verify-deployment.test.ts"
+    "test": "vitest run --root ../.. --passWithNoTests tests/unit/mcp-server.admin-auth.test.ts tests/unit/mcp-server.oauth-pkce.test.ts tests/unit/mcp-server.tools.test.ts tests/unit/mail-search.test.ts tests/unit/mail-body-shaping.test.ts tests/unit/draft-service.test.ts tests/unit/attachment-uploads.test.ts tests/unit/attachment-downloads.test.ts tests/unit/reply-matching.test.ts tests/security/admin-dashboard.security.test.ts tests/unit/signature-store.test.ts tests/unit/mcp-server.http.test.ts tests/unit/mcp-server.hardening.test.ts tests/security/http-hardening.security.test.ts tests/security/mcp-oauth-consent.security.test.ts tests/unit/verify-deployment.test.ts tests/unit/mail-events.webhooks.test.ts tests/unit/mail-events.pipeline.test.ts tests/unit/mail-events.mcp.test.ts tests/integration/mail-events.store.test.ts"
   },
   "dependencies": {
     "@fastify/formbody": "^8.0.2",

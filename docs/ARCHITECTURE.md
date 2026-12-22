@@ -60,20 +60,22 @@ calls a provider SDK directly.
 
 ### Modules of `apps/mcp-server/src`
 
-| Module                                            | Role                                                                                                       |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `server.ts`, `serverless.ts`, `index.ts`          | Fastify setup, error and not-found handlers, and the entry points for Vercel and for a standalone process. |
-| `http-security.ts`                                | Security headers, content security policy and the same-origin check for admin posts.                       |
-| `admin-auth-throttle.ts`, `admin-warnings.ts`     | Client network keys, admin login throttling, and the short-password and proxy warnings.                    |
-| `error-reporting.ts`                              | Optional Sentry reporter with its data filter.                                                             |
-| `auth.ts`                                         | MCP authentication: Basic, legacy headers and Bearer tokens.                                               |
-| `mcp-oauth.ts`, `oauth-pages.ts`                  | MCP authorization server: registration, consent page, `/authorize`, `/token`.                              |
-| `oauth.ts`, `microsoft-oauth.ts`, `zoho-oauth.ts` | Provider connect flows and the admin Basic guard.                                                          |
-| `admin-dashboard.ts`, `admin-mailboxes.ts`        | Server-rendered dashboard, mailbox add and edit, signatures, migrations and kill switch.                   |
-| `tools.ts`                                        | MCP tool registration, health snapshot and tool auditing.                                                  |
-| `mail-search.ts`, `reply-matching.ts`             | Cross-provider reads and outreach reply correlation.                                                       |
-| `signature-store.ts`, `adapters.ts`               | Stored signatures and the provider adapter factory.                                                        |
-| `drafts/`                                         | The draft service, split by concern (below). `draft-service.ts` re-exports it for older imports.           |
+| Module                                            | Role                                                                                                                                                                                                                                       |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `server.ts`, `serverless.ts`, `index.ts`          | Fastify setup, error and not-found handlers, and the entry points for Vercel and for a standalone process.                                                                                                                                 |
+| `http-security.ts`                                | Security headers, content security policy and the same-origin check for admin posts.                                                                                                                                                       |
+| `admin-auth-throttle.ts`, `admin-warnings.ts`     | Client network keys, admin login throttling, and the short-password and proxy warnings.                                                                                                                                                    |
+| `error-reporting.ts`                              | Optional Sentry reporter with its data filter.                                                                                                                                                                                             |
+| `auth.ts`                                         | MCP authentication: Basic, legacy headers and Bearer tokens.                                                                                                                                                                               |
+| `mcp-oauth.ts`, `oauth-pages.ts`                  | MCP authorization server: registration, consent page, `/authorize`, `/token`.                                                                                                                                                              |
+| `oauth.ts`, `microsoft-oauth.ts`, `zoho-oauth.ts` | Provider connect flows and the admin Basic guard.                                                                                                                                                                                          |
+| `admin-dashboard.ts`, `admin-mailboxes.ts`        | Server-rendered dashboard, mailbox add and edit, signatures, migrations and kill switch.                                                                                                                                                   |
+| `tools.ts`                                        | MCP tool registration, health snapshot and tool auditing.                                                                                                                                                                                  |
+| `mail-search.ts`, `reply-matching.ts`             | Cross-provider reads and outreach reply correlation.                                                                                                                                                                                       |
+| `signature-store.ts`, `adapters.ts`               | Stored signatures and the provider adapter factory.                                                                                                                                                                                        |
+| `drafts/`                                         | The draft service, split by concern (below). `draft-service.ts` re-exports it for older imports.                                                                                                                                           |
+| `mail-events/`                                    | MCP Events (`email.received`), behind `MAIL_EVENTS`. See below.                                                                                                                                                                            |
+| `attachments/`                                    | Staged files in S3-compatible storage: local uploads for drafts and, with `DOWNLOAD_ATTACHMENTS`, downloads of mailbox files. See [ADR 0006](ADR/0006-local-draft-attachment-uploads.md) and [ADR 0007](ADR/0007-attachment-downloads.md). |
 
 The draft service in `drafts/` has one file per concern:
 
@@ -117,6 +119,17 @@ gateway's own origin is refused with HTTP 403 before authentication. An unhandle
 JSON 500 with a correlation id, and an unknown route returns a JSON 404. See
 [SECURITY.md](SECURITY.md#admin-surface).
 
+MCP Events in `mail-events/` (see [ADR 0004](ADR/0004-mcp-events-email-received.md)):
+
+| File                                    | Role                                                                                   |
+| --------------------------------------- | -------------------------------------------------------------------------------------- |
+| `event.ts`                              | The event: argument and payload schemas, canonical arguments, deterministic ids.       |
+| `rpc.ts`, `subscriptions.ts`            | The `events` capability and `events/*` methods, and their checks before storing.       |
+| `webhook-signing.ts`, `verification.ts` | Standard Webhooks signatures and the signed challenge that verifies a callback.        |
+| `outbound.ts`                           | The only client-chosen outbound HTTP: HTTPS only, public addresses only, no redirects. |
+| `cron.ts`, `ingest.ts`, `delivery.ts`   | The cron route and tick: Inbox change detection, then signed delivery with retries.    |
+| `store.ts`, `store-postgres.ts`         | The persistence contract and its PostgreSQL implementation with leased claims.         |
+
 ## Data model
 
 PostgreSQL is the system of record. The schema is in `packages/database/src/schema.ts` and the SQL
@@ -134,12 +147,19 @@ history is in `migrations/`.
 | `idempotency_keys`                          | Keys and stored responses for create operations.                                                                                                                                                                       |
 | `daily_mailbox_usage`                       | Per-day counters: drafts created, messages sent, and messages sent per identity.                                                                                                                                       |
 | `mcp_clients`, `mcp_oauth_grants`           | MCP client records (hashed secrets, allowlist, kill switch flag) and OAuth grants issued to MCP clients.                                                                                                               |
+| `mailbox_change_cursors`                    | MCP Events: the provider change cursor of each mailbox and the lease of the tick reading it.                                                                                                                           |
+| `mail_events`                               | MCP Events ledger: one row per received message (ids, sender, subject, no body), `seq` as delivery order, kept 7 days.                                                                                                 |
+| `mcp_event_subscriptions`                   | MCP Events subscriptions: client, arguments, callback URL, encrypted webhook secret (and the previous one during a rotation), expiry and delivery position.                                                            |
+| `mail_event_ledger`                         | MCP Events: one row holding the highest committed ledger `seq`, the replay head that survives retention.                                                                                                               |
+| `draft_attachment_uploads`                  | Local files staged for drafts: client, mailbox, opaque storage key, declared size, optional SHA-256 and expiry. No file content.                                                                                       |
+| `attachment_downloads`                      | Mailbox files staged for a client download: client, mailbox, opaque storage key, size and expiry. No file name and no content.                                                                                         |
 | `audit_events`                              | Audit trail with correlation id, client, mailbox, tool, operation, result, error code and timings.                                                                                                                     |
 | `gateway_schema_migrations`                 | Applied migration versions. The runner creates this table.                                                                                                                                                             |
 
 Rules that follow from the schema:
 
-- Email bodies and MIME payloads are not stored. Only metadata, hashes and short snippets are.
+- Email bodies and MIME payloads are not stored. Only metadata, hashes and short snippets are. The
+  MCP Events ledger keeps the sender and subject of received mail for 7 days.
 - Keys for token encryption never enter the database. Only ciphertext does.
 - An existing provider draft can enter the registry only through `adopt_external_drafts`. The
   adapter resolves the message id and checks live that the target is still an unsent draft.

@@ -8,10 +8,11 @@ import Fastify, {
 import rateLimit from '@fastify/rate-limit';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { GatewayConfig } from '@yempik/core';
-import type { Database } from '@yempik/database';
+import { attachmentStorageSettings, type FeatureFlags, type GatewayConfig } from '@yempik/core';
+import { loadTokenKeyring, type TokenKeyring } from '@yempik/security';
+import { createDatabase, type Database } from '@yempik/database';
 import type { AuditWriter } from '@yempik/observability';
-import { createCorrelationId, createLogger } from '@yempik/observability';
+import { createAuditWriter, createCorrelationId, createLogger } from '@yempik/observability';
 import formbody from '@fastify/formbody';
 import { adminThrottleKey } from './admin-auth-throttle.js';
 import { registerAdminDashboard } from './admin-dashboard.js';
@@ -23,6 +24,15 @@ import {
   isWeakAdminSecret,
 } from './admin-warnings.js';
 import { createMcpAuthenticationMiddleware, type AuthenticatedRequest } from './auth.js';
+import {
+  createAttachmentDownloadService,
+  createAttachmentUploadService,
+  createDatabaseAttachmentDownloadStore,
+  createDatabaseAttachmentUploadStore,
+  createS3AttachmentBlobStore,
+  type AttachmentDownloadService,
+  type AttachmentUploadService,
+} from './attachments/index.js';
 import { createErrorReporter, type ErrorReporter } from './error-reporting.js';
 import { registerHttpSecurity } from './http-security.js';
 import { registerMcpOAuthRoutes, type McpOAuthStore } from './mcp-oauth.js';
@@ -32,6 +42,14 @@ import { registerZohoOAuthRoutes } from './zoho-oauth.js';
 import type { AdapterFactory } from './mail-search.js';
 import type { DraftAdapterFactory } from './draft-service.js';
 import { adapterWiring, createMcpServer, gatewayHealth } from './tools.js';
+import { CRON_POOL_OPTIONS, registerMailEventsCron } from './mail-events/cron.js';
+import { createOutboundHttp, type OutboundHttp } from './mail-events/outbound.js';
+import type { MailEventsStore } from './mail-events/store.js';
+import { createPostgresMailEventsStore } from './mail-events/store-postgres.js';
+import {
+  createEventSubscriptionService,
+  type EventSubscriptionService,
+} from './mail-events/subscriptions.js';
 
 export interface ServerDependencies {
   config: GatewayConfig;
@@ -59,6 +77,17 @@ export interface ServerDependencies {
    * does), or clients could pick their own IP and escape the per-IP limits.
    */
   trustProxy?: GatewayConfig['TRUST_PROXY'];
+  /** Defaults to the process feature flags. */
+  featureFlags?: FeatureFlags;
+  /** MCP Events seams for tests: the ledger store and the callback HTTP client. */
+  mailEvents?: { store?: MailEventsStore; http?: OutboundHttp };
+  /** Staged local attachment uploads; defaults to S3 storage when ATTACHMENT_STORAGE_* vars are set. */
+  attachmentUploads?: AttachmentUploadService;
+  /**
+   * Mailbox files handed to the client; defaults to S3 storage when
+   * ATTACHMENT_STORAGE_* vars are set. Exposed only with DOWNLOAD_ATTACHMENTS.
+   */
+  attachmentDownloads?: AttachmentDownloadService;
 }
 
 /**
@@ -77,6 +106,11 @@ function fastifyTrustProxy(
 
 export async function buildServer(dependencies: ServerDependencies): Promise<FastifyInstance> {
   const { config, database, audit, adapterFactory, draftAdapterFactory } = dependencies;
+  // Only MAIL_EVENTS is read at boot, raw, as the configuration reads it: the
+  // flags themselves are parsed where they always were, when the MCP tools
+  // are built for a request.
+  const mailEventsEnabled =
+    dependencies.featureFlags?.MAIL_EVENTS ?? process.env.MAIL_EVENTS === 'true';
   // Widened to Fastify's logger interface so the instance keeps the default
   // FastifyInstance type that route modules are written against.
   const logger: FastifyBaseLogger =
@@ -224,24 +258,136 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
     });
   }
 
+  const storageSettings = attachmentStorageSettings(config);
+  const blobStore =
+    storageSettings === undefined
+      ? undefined
+      : createS3AttachmentBlobStore({ settings: storageSettings });
+  const attachmentUploads: AttachmentUploadService | undefined =
+    dependencies.attachmentUploads ??
+    (blobStore === undefined
+      ? undefined
+      : createAttachmentUploadService({
+          store: createDatabaseAttachmentUploadStore(database),
+          blobStore,
+        }));
+  // Built whenever storage is configured, also with DOWNLOAD_ATTACHMENTS off:
+  // the cron sweep must still delete the copies staged before the flag changed.
+  const attachmentDownloads: AttachmentDownloadService | undefined =
+    dependencies.attachmentDownloads ??
+    (blobStore === undefined
+      ? undefined
+      : createAttachmentDownloadService({
+          store: createDatabaseAttachmentDownloadStore(database),
+          blobStore,
+        }));
+
+  // MCP Events: with MAIL_EVENTS off neither the events/* methods nor the
+  // cron route exist.
+  let eventSubscriptions: EventSubscriptionService | undefined;
+  if (mailEventsEnabled) {
+    // Delivery stops exactly when MCP authorization would refuse the client.
+    const clientAccess = { environment: config.NODE_ENV };
+    const store =
+      dependencies.mailEvents?.store ?? createPostgresMailEventsStore(database, clientAccess);
+    const http = dependencies.mailEvents?.http ?? createOutboundHttp();
+    let keyring: TokenKeyring | undefined;
+    const loadKeyring = () =>
+      (keyring ??= loadTokenKeyring(
+        config.TOKEN_ENCRYPTION_KEYS,
+        config.TOKEN_ENCRYPTION_CURRENT_VERSION,
+      ));
+    eventSubscriptions = createEventSubscriptionService({
+      store,
+      http,
+      audit,
+      keyring: loadKeyring,
+    });
+    // loadGatewayConfig refuses MAIL_EVENTS without CRON_SECRET; flags given
+    // directly (tests) may still lack it, and then there is no route.
+    if (config.CRON_SECRET === undefined) {
+      app.log.error({ setting: 'CRON_SECRET' }, 'mail events cron route disabled: no secret');
+    } else {
+      // The cron's ledger and audit writes use their own pool, whose
+      // checkout is bounded; injected stores (tests) keep the given ones.
+      const cronDatabase =
+        dependencies.mailEvents?.store === undefined
+          ? createDatabase(config.DATABASE_URL, CRON_POOL_OPTIONS)
+          : undefined;
+      if (cronDatabase !== undefined) {
+        app.addHook('onClose', async () => {
+          await cronDatabase.pool.end();
+        });
+      }
+      registerMailEventsCron(app, {
+        cronSecret: config.CRON_SECRET,
+        globalKillSwitch: config.GLOBAL_KILL_SWITCH,
+        store:
+          cronDatabase === undefined
+            ? store
+            : createPostgresMailEventsStore(cronDatabase.db, clientAccess),
+        adapterFactory: adapterFactory ?? (() => undefined),
+        http,
+        keyring: loadKeyring,
+        audit: cronDatabase === undefined ? audit : createAuditWriter(cronDatabase.db),
+        ...(attachmentUploads === undefined && attachmentDownloads === undefined
+          ? {}
+          : {
+              cleanupExpiredAttachments: async (correlationId: string, signal: AbortSignal) => {
+                // Both sweeps run even when one fails; the route logs the failure.
+                const sweeps = await Promise.allSettled(
+                  [attachmentUploads, attachmentDownloads]
+                    .filter((service) => service !== undefined)
+                    .map((service) => service.cleanupExpired({ correlationId, limit: 50, signal })),
+                );
+                const failed = sweeps.find((sweep) => sweep.status === 'rejected');
+                if (failed !== undefined) throw failed.reason;
+              },
+            }),
+      });
+    }
+  }
+
   app.get('/health/live', () => ({ status: 'ok' }));
   app.get('/health/ready', async (_request, reply) => {
     const health = await gatewayHealth(database, adapters);
     return health.status === 'ok' ? health : reply.code(503).send(health);
   });
 
+  // No standalone SSE stream: the transport is stateless, so nothing could ever
+  // be pushed on it (MCP Events go out as webhooks), yet each open stream holds
+  // a serverless function until maxDuration and clients reopen it at once. The
+  // MCP spec lets a server answer 405 here; clients then stop asking.
+  const mcpRateLimit = {
+    rateLimit: { max: config.MCP_RATE_LIMIT_MAX, timeWindow: config.MCP_RATE_LIMIT_WINDOW_MS },
+  };
+  app.get('/mcp', { config: mcpRateLimit }, (_request, reply) =>
+    reply
+      .code(405)
+      .header('allow', 'POST, DELETE')
+      .send({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed: this server offers no SSE stream.' },
+        id: null,
+      }),
+  );
+
   app.route({
-    method: ['GET', 'POST', 'DELETE'],
+    method: ['POST', 'DELETE'],
     url: '/mcp',
-    config: {
-      rateLimit: { max: config.MCP_RATE_LIMIT_MAX, timeWindow: config.MCP_RATE_LIMIT_WINDOW_MS },
-    },
+    config: mcpRateLimit,
     preHandler: createMcpAuthenticationMiddleware(database, config, audit),
     async handler(request, reply) {
       const auth = (request as AuthenticatedRequest).mcpAuth;
       if (!auth) return;
 
       const server = createMcpServer(database, audit, auth, {
+        ...(dependencies.featureFlags === undefined
+          ? {}
+          : { featureFlags: dependencies.featureFlags }),
+        ...(eventSubscriptions === undefined ? {} : { eventSubscriptions }),
+        ...(attachmentUploads === undefined ? {} : { attachmentUploads }),
+        ...(attachmentDownloads === undefined ? {} : { attachmentDownloads }),
         ...(adapterFactory === undefined ? {} : { adapterFactory }),
         ...(draftAdapterFactory === undefined ? {} : { draftAdapterFactory }),
         quoteTimeZone: config.GATEWAY_TIME_ZONE,

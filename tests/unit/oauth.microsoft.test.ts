@@ -7,6 +7,7 @@ import {
   MICROSOFT_GRAPH_SCOPES,
   MICROSOFT_REFRESH_TOKEN_KIND,
   type CompleteConnectionInput,
+  type MarkTokenRefreshedOptions,
   type OAuthMailbox,
   type OAuthStore,
 } from '../../packages/oauth/src/index.js';
@@ -37,6 +38,7 @@ interface FakeStore {
   errors: { mailboxId: string; errorCode: string }[];
   revoked: string[];
   refreshed: string[];
+  refreshCalls: { mailboxId: string; options?: MarkTokenRefreshedOptions }[];
 }
 
 function createFakeStore(mailbox: OAuthMailbox | undefined = MAILBOX): FakeStore {
@@ -44,11 +46,13 @@ function createFakeStore(mailbox: OAuthMailbox | undefined = MAILBOX): FakeStore
   const errors: { mailboxId: string; errorCode: string }[] = [];
   const revoked: string[] = [];
   const refreshed: string[] = [];
+  const refreshCalls: { mailboxId: string; options?: MarkTokenRefreshedOptions }[] = [];
   return {
     completed,
     errors,
     revoked,
     refreshed,
+    refreshCalls,
     store: {
       getMailbox: (mailboxId) =>
         Promise.resolve(mailbox && mailbox.id === mailboxId ? mailbox : undefined),
@@ -65,8 +69,9 @@ function createFakeStore(mailbox: OAuthMailbox | undefined = MAILBOX): FakeStore
         return Promise.resolve();
       },
       getActiveRefreshToken: () => Promise.resolve(undefined),
-      markTokenRefreshed: (mailboxId) => {
+      markTokenRefreshed: (mailboxId, options) => {
         refreshed.push(mailboxId);
+        refreshCalls.push(options === undefined ? { mailboxId } : { mailboxId, options });
         return Promise.resolve();
       },
     },
@@ -430,6 +435,75 @@ describe('Microsoft access token refresh', () => {
     expect(error.message).toContain('invalid_grant');
     expect(error.message).toContain('error_codes 65001');
     expect(error.message).toContain('has not consented');
+  });
+
+  it('encrypts and persists a rotated refresh token returned by Microsoft', async () => {
+    const fake = createFakeStore();
+    fake.store.getActiveRefreshToken = () =>
+      Promise.resolve(encryptToken('old-refresh-token', KEYRING));
+    const { fetchImpl } = createFakeFetch({
+      token: () =>
+        jsonResponse(200, {
+          access_token: 'fresh-access-token',
+          refresh_token: 'rotated-refresh-token',
+          expires_in: 3599,
+        }),
+    });
+    const service = createService(fake, fetchImpl);
+
+    const token = await service.getAccessToken(MAILBOX.id, CORRELATION_ID);
+    expect(token.accessToken).toBe('fresh-access-token');
+    expect(fake.refreshCalls).toHaveLength(1);
+    const rotated = fake.refreshCalls[0]?.options?.rotatedRefreshToken;
+    expect(rotated?.provider).toBe('microsoft');
+    expect(rotated?.tokenKind).toBe(MICROSOFT_REFRESH_TOKEN_KIND);
+    expect(decryptToken(rotated!.encryptedRefreshToken, KEYRING)).toBe('rotated-refresh-token');
+    expect(fake.refreshCalls[0]?.options?.bounded).toBeUndefined();
+  });
+
+  it('skips rotation when Microsoft returns the same refresh token or omits it', async () => {
+    const fake = createFakeStore();
+    fake.store.getActiveRefreshToken = () =>
+      Promise.resolve(encryptToken('unchanged-refresh-token', KEYRING));
+    const { fetchImpl } = createFakeFetch({
+      token: () =>
+        jsonResponse(200, {
+          access_token: 'fresh-access-token',
+          refresh_token: 'unchanged-refresh-token',
+          expires_in: 3599,
+        }),
+    });
+    const service = createService(fake, fetchImpl);
+
+    await service.getAccessToken(MAILBOX.id, CORRELATION_ID);
+    expect(fake.refreshCalls).toEqual([{ mailboxId: MAILBOX.id }]);
+  });
+
+  it('marks rotated token persistence bounded when called under a cron deadline', async () => {
+    const fake = createFakeStore();
+    fake.store.getActiveRefreshToken = () =>
+      Promise.resolve(encryptToken('old-refresh-token', KEYRING));
+    const { fetchImpl } = createFakeFetch({
+      token: () =>
+        jsonResponse(200, {
+          access_token: 'fresh-access-token',
+          refresh_token: 'rotated-under-deadline',
+          expires_in: 3599,
+        }),
+    });
+    const service = createService(fake, fetchImpl);
+
+    await service.getAccessToken(MAILBOX.id, CORRELATION_ID, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    expect(fake.refreshCalls).toHaveLength(1);
+    expect(fake.refreshCalls[0]?.options?.bounded).toBe(true);
+    expect(
+      decryptToken(
+        fake.refreshCalls[0]!.options!.rotatedRefreshToken!.encryptedRefreshToken,
+        KEYRING,
+      ),
+    ).toBe('rotated-under-deadline');
   });
 });
 

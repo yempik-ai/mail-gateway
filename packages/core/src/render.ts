@@ -55,8 +55,21 @@ const SAFE_CSS_VALUE = /^(?!.*(?:url|expression)\s*\()[a-z0-9#.,%()\s-]+$/iu;
 const LENGTHS = /^(?:-?\d*\.?\d+(?:px|em|ex|rem|pt|%)?\s*){1,4}$/iu;
 const FONT_FAMILY = /^[a-z0-9\s,'"-]+$/iu;
 const KEYWORD_ALIGN = /^(?:left|right|center|justify|start|end)$/iu;
+const KEYWORD_FONT_WEIGHT = /^(?:normal|bold|bolder|lighter|[1-8]\d{2}|900)$/iu;
+const KEYWORD_TEXT_DECORATION = /^(?:none|underline)$/iu;
+const KEYWORD_IMG_DISPLAY = /^(?:block|inline-block)$/iu;
+const KEYWORD_IMG_BORDER = /^(?:0|none)$/iu;
+const BORDER_RADIUS =
+  /^(?:(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|ex|rem|pt|%)?)(?:\s+(?:(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|ex|rem|pt|%)?)){0,3}$/iu;
+const KEYWORD_VERTICAL_ALIGN = /^(?:baseline|sub|super|top|text-top|middle|bottom|text-bottom)$/iu;
+const KEYWORD_BORDER_COLLAPSE = /^(?:collapse|separate)$/iu;
+// Strict tel: href validation for signatures and quotes: optional leading +,
+// at least one digit, and only digits, spaces or hyphens.
+const TEL_URL = /^tel:\+?[0-9][0-9 -]*$/iu;
 
-const ALLOWED_STYLES: Record<string, RegExp[]> = {
+type StyleAllowlist = Readonly<Record<string, readonly RegExp[]>>;
+
+const ALLOWED_STYLES: StyleAllowlist = {
   margin: [LENGTHS],
   'margin-top': [LENGTHS],
   'margin-right': [LENGTHS],
@@ -73,6 +86,32 @@ const ALLOWED_STYLES: Record<string, RegExp[]> = {
   'border-left': [SAFE_CSS_VALUE],
   'text-align': [KEYWORD_ALIGN],
   'line-height': [SAFE_CSS_VALUE],
+};
+
+// Extra style rules kept strictly to signatures and quoted originals (not body Markdown/HTML).
+const EXTENDED_BASE_STYLES: StyleAllowlist = {
+  ...ALLOWED_STYLES,
+  'font-weight': [KEYWORD_FONT_WEIGHT],
+  'vertical-align': [KEYWORD_VERTICAL_ALIGN],
+};
+
+const EXTENDED_LINK_STYLES: StyleAllowlist = {
+  color: [SAFE_CSS_VALUE],
+  'text-decoration': [KEYWORD_TEXT_DECORATION],
+  'font-weight': [KEYWORD_FONT_WEIGHT],
+};
+
+const EXTENDED_IMG_STYLES: StyleAllowlist = {
+  ...ALLOWED_STYLES,
+  'vertical-align': [KEYWORD_VERTICAL_ALIGN],
+  'border-radius': [BORDER_RADIUS],
+  display: [KEYWORD_IMG_DISPLAY],
+  border: [KEYWORD_IMG_BORDER],
+};
+
+const EXTENDED_TABLE_STYLES: StyleAllowlist = {
+  ...EXTENDED_BASE_STYLES,
+  'border-collapse': [KEYWORD_BORDER_COLLAPSE],
 };
 
 const STYLED_TAGS = [
@@ -168,6 +207,13 @@ interface SanitizeProfile {
   attributes: Record<string, string[]>;
   /** Allowed class names, for tags whose attributes include `class`. */
   classes?: Readonly<Record<string, readonly string[]>>;
+  /** Allowed CSS properties for this profile (defaults to ALLOWED_STYLES when omitted). */
+  styles?: {
+    default: StyleAllowlist;
+    byTag?: Readonly<Record<string, StyleAllowlist>>;
+  };
+  /** Allow validated `tel:` links on `<a href>` (signatures and quotes only). */
+  allowTelLinks?: boolean;
   /** Rewrites an allowed tag's raw attributes before they are filtered. */
   transform?: (tag: string, attributes: Map<string, string>) => void;
 }
@@ -190,6 +236,7 @@ const BASE_PROFILE: SanitizeProfile = { attributes: baseAttributes() };
 function extendedProfile(): SanitizeProfile {
   const attributes = baseAttributes();
   const layout = ['width', 'height', 'align', 'valign', 'bgcolor', 'style'];
+  attributes.a = ['href', 'target', 'rel', 'style'];
   attributes.table = [...layout, 'cellpadding', 'cellspacing', 'border', 'dir'];
   attributes.tr = layout;
   attributes.td = [...layout, 'colspan', 'rowspan', 'dir'];
@@ -203,6 +250,15 @@ function extendedProfile(): SanitizeProfile {
       div: ['gmail_quote', 'gmail_quote_container', 'gmail_attr', 'gmail_signature'],
       blockquote: ['gmail_quote'],
     },
+    styles: {
+      default: EXTENDED_BASE_STYLES,
+      byTag: {
+        a: EXTENDED_LINK_STYLES,
+        img: EXTENDED_IMG_STYLES,
+        table: EXTENDED_TABLE_STYLES,
+      },
+    },
+    allowTelLinks: true,
   };
 }
 
@@ -266,7 +322,7 @@ function escapeAttribute(value: string, keepUnknownEntities: boolean): string {
     .replace(/>/gu, '&gt;');
 }
 
-function isAllowedUrl(tag: string, url: string): boolean {
+function isAllowedUrl(profile: SanitizeProfile, tag: string, url: string): boolean {
   // Clients skip control characters and spaces while reading a URL, so
   // "java\tscript:" is still a javascript: URL: they go before the scheme is read.
   const compact = Array.from(url)
@@ -275,7 +331,11 @@ function isAllowedUrl(tag: string, url: string): boolean {
   const scheme = /^([a-z][a-z0-9.+-]*):/iu.exec(compact)?.[1];
   // A protocol-relative URL would take whatever scheme the client renders under.
   if (scheme === undefined) return !/^[/\\]{2}/u.test(compact);
-  return (tag === 'img' ? IMAGE_SCHEMES : LINK_SCHEMES).includes(scheme.toLowerCase());
+  const lower = scheme.toLowerCase();
+  if (lower === 'tel') {
+    return tag === 'a' && profile.allowTelLinks === true && TEL_URL.test(url);
+  }
+  return (tag === 'img' ? IMAGE_SCHEMES : LINK_SCHEMES).includes(lower);
 }
 
 // Declarations split on semicolons outside quotes and parentheses, so a quoted
@@ -309,16 +369,17 @@ function splitDeclarations(style: string): string[] {
 const IMPORTANT = /\s*!\s*important\s*$/iu;
 
 /** Allowed declarations whose whole value passes the property's pattern, as "prop:value;prop:value". */
-function filterStyle(style: string): string {
+function filterStyle(profile: SanitizeProfile, tag: string, style: string): string {
+  const allowedStyles = profile.styles?.byTag?.[tag] ?? profile.styles?.default ?? ALLOWED_STYLES;
   const kept: string[] = [];
   for (const declaration of splitDeclarations(style.replace(/\/\*.*?\*\//gsu, ''))) {
     const colon = declaration.indexOf(':');
     if (colon === -1) continue;
-    const property = declaration.slice(0, colon).trim();
+    const property = declaration.slice(0, colon).trim().toLowerCase();
     const rawValue = declaration.slice(colon + 1);
     const important = IMPORTANT.test(rawValue);
     const value = rawValue.replace(IMPORTANT, '').trim();
-    const patterns = Object.hasOwn(ALLOWED_STYLES, property) ? ALLOWED_STYLES[property] : [];
+    const patterns = Object.hasOwn(allowedStyles, property) ? allowedStyles[property] : [];
     if (patterns?.some((pattern) => pattern.test(value)) === true) {
       kept.push(`${property}:${value}${important ? ' !important' : ''}`);
     }
@@ -335,8 +396,8 @@ function attributeValue(
 ): string | undefined {
   // Only alt means something empty: alt="" marks a decorative image.
   if (value === '') return name === 'alt' ? '' : undefined;
-  if (URL_ATTRIBUTES.has(name)) return isAllowedUrl(tag, value) ? value : undefined;
-  if (name === 'style') return filterStyle(value) || undefined;
+  if (URL_ATTRIBUTES.has(name)) return isAllowedUrl(profile, tag, value) ? value : undefined;
+  if (name === 'style') return filterStyle(profile, tag, value) || undefined;
   if (name === 'class') {
     const allowed = profile.classes?.[tag] ?? [];
     return (

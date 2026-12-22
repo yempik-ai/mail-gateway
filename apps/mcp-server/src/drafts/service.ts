@@ -1,8 +1,10 @@
 // The draft service facade: resolves the options once into a context and
 // binds every operation to it.
 
+import type { AttachmentUploadService } from '../attachments/service.js';
 import type { SignatureStore } from '../signature-store.js';
 import {
+  ATTACHMENT_PROVIDER_TIMEOUT_MS,
   DEFAULT_BATCH_DEADLINE_MS,
   DRAFT_PROVIDER_TIMEOUT_MS,
   STALE_SENDING_TIMEOUT_FACTOR,
@@ -42,11 +44,17 @@ export interface DraftServiceOptions {
   store: DraftStore;
   draftAdapterFactory: DraftAdapterFactory;
   correlationId: string;
+  /** Authenticated MCP client id, required to attach staged local uploads. */
+  mcpClientId?: string | undefined;
+  /** Optional staged local upload resolver (present when S3 storage is configured). */
+  attachmentUploads?: AttachmentUploadService | undefined;
   /** Signatures and display names per sending identity; without it drafts go out unsigned. */
   signatureStore?: SignatureStore | undefined;
   /** IANA time zone of the attribution line quoted below replies (adapter default: UTC). */
   quoteTimeZone?: string | undefined;
   timeoutMs?: number | undefined;
+  /** Bound on a provider call that copies files into a draft (default `ATTACHMENT_PROVIDER_TIMEOUT_MS`). */
+  attachmentTimeoutMs?: number | undefined;
   /**
    * Time budget of each batch operation (`createOutreachDrafts`,
    * `adoptExternalDrafts`, `deleteOutreachDrafts`), measured from the start of
@@ -73,16 +81,22 @@ export interface DraftService {
 
 export function createDraftService(options: DraftServiceOptions): DraftService {
   const timeoutMs = options.timeoutMs ?? DRAFT_PROVIDER_TIMEOUT_MS;
+  const attachmentTimeoutMs = options.attachmentTimeoutMs ?? ATTACHMENT_PROVIDER_TIMEOUT_MS;
   const ctx: DraftServiceContext = {
     store: options.store,
     draftAdapterFactory: options.draftAdapterFactory,
     correlationId: options.correlationId,
+    mcpClientId: options.mcpClientId,
+    attachmentUploads: options.attachmentUploads,
     signatureStore: options.signatureStore,
     quoteTimeZone: options.quoteTimeZone,
     timeoutMs,
+    attachmentTimeoutMs,
     batchDeadlineMs: options.batchDeadlineMs ?? DEFAULT_BATCH_DEADLINE_MS,
     now: options.now ?? (() => new Date()),
-    staleSendingAfterMs: STALE_SENDING_TIMEOUT_FACTOR * timeoutMs,
+    // A send can run under the longer file-copy bound (Zoho), so a claim is
+    // stale only past the longer of the two.
+    staleSendingAfterMs: STALE_SENDING_TIMEOUT_FACTOR * Math.max(timeoutMs, attachmentTimeoutMs),
   };
 
   return {

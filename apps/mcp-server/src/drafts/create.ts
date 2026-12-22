@@ -3,6 +3,7 @@
 
 import { GatewayError } from '@yempik/core';
 import type { GatewayErrorCode } from '@yempik/core';
+import { parseDraftAttachments, providerTimeoutFor, resolveStagedUploads } from './attachments.js';
 import {
   bodyProblem,
   composeBody,
@@ -28,6 +29,7 @@ import {
   isValidRecipient,
   messageReferenceOf,
   normalizeRecipient,
+  parseCcRecipients,
   usageDateOf,
 } from './records.js';
 import { createDraftRouter, routableMailboxes } from './routing.js';
@@ -126,6 +128,13 @@ export async function createOutreachDrafts(
 
     if (!isValidRecipient(recipient)) {
       results.push(failure('INVALID_RECIPIENT'));
+      continue;
+    }
+    // cc adds recipients to this one draft: it is not part of the dedup key,
+    // the routing or the limits, which all follow `to`.
+    const parsedCc = parseCcRecipients(entry.cc ?? [], [recipient]);
+    if ('problem' in parsedCc) {
+      results.push({ ...failure('INVALID_RECIPIENT'), errorMessage: parsedCc.problem });
       continue;
     }
     if (entry.subject.trim() === '') {
@@ -255,6 +264,7 @@ export async function createOutreachDrafts(
       const snapshot = await withProviderTimeout(
         adapter.createDraft({
           to: [recipient],
+          ...(parsedCc.cc.length === 0 ? {} : { cc: parsedCc.cc }),
           ...(composed.from === undefined ? {} : { from: composed.from }),
           ...(composed.fromDisplayName === undefined
             ? {}
@@ -321,6 +331,7 @@ export async function createOutreachDrafts(
         ...(snapshot.providerWebUrl === undefined
           ? {}
           : { providerWebUrl: snapshot.providerWebUrl }),
+        ...(snapshot.cc === undefined ? {} : { cc: snapshot.cc }),
       });
     } catch (error) {
       const gatewayError = toGatewayFailure(error, correlationId);
@@ -370,9 +381,14 @@ export async function createReplyDraft(
   ctx: DraftServiceContext,
   input: CreateReplyDraftInput,
 ): Promise<DraftResult> {
-  const { store, correlationId, quoteTimeZone, timeoutMs, now } = ctx;
+  const { store, correlationId, quoteTimeZone, now } = ctx;
   const problem = bodyProblem(input);
   if (problem !== undefined) throw invalid(problem, correlationId);
+  const parsedAttachments = parseDraftAttachments(input.attachments, correlationId);
+  const normalizedAttachments = [
+    ...parsedAttachments.mailboxReferences,
+    ...parsedAttachments.uploadIds.map((uploadId) => ({ uploadId })),
+  ];
 
   // A reply lives in the mailbox that holds the source message.
   // There is deliberately no way for the caller to redirect it elsewhere.
@@ -380,7 +396,7 @@ export async function createReplyDraft(
   const fromAddress = requireSendingIdentity(mailbox, input.fromAddress, correlationId);
   if (input.campaignId !== undefined) await store.ensureCampaign(input.campaignId);
 
-  const idempotencyKey = replyIdempotencyKey(input);
+  const idempotencyKey = replyIdempotencyKey({ ...input, attachments: normalizedAttachments });
   const hash = contentHash(rawDraftBody(input));
   // The claim needs only the raw-body hash; the body is composed after it so
   // an idempotent retry answers 'duplicate' without rendering or reading the
@@ -406,8 +422,13 @@ export async function createReplyDraft(
 
   const row = claim.claimed;
   try {
-    // Inside the try: a compose failure marks the claimed row failed like an
-    // adapter failure does, so a retry can reclaim the key.
+    // Inside the try: a compose or upload-resolution failure marks the claimed
+    // row failed like an adapter failure does, so a retry can reclaim the key.
+    const uploadedAttachments = await resolveStagedUploads(
+      ctx,
+      parsedAttachments.uploadIds,
+      mailbox.id,
+    );
     const composed = await composeBody(
       ctx,
       mailbox,
@@ -430,11 +451,21 @@ export async function createReplyDraft(
         // original below it, the way mail clients lay out a reply.
         quoteOriginal: true,
         ...(quoteTimeZone === undefined ? {} : { quoteTimeZone }),
+        ...(parsedAttachments.mailboxReferences.length === 0
+          ? {}
+          : { attachments: parsedAttachments.mailboxReferences }),
+        ...(uploadedAttachments.length === 0 ? {} : { uploadedAttachments }),
       }),
-      timeoutMs,
+      providerTimeoutFor(ctx, parsedAttachments),
       mailbox.id,
       correlationId,
     );
+
+    if (parsedAttachments.uploadIds.length > 0) {
+      await ctx.attachmentUploads
+        ?.markUploadsAttached(parsedAttachments.uploadIds, correlationId)
+        .catch(() => undefined);
+    }
 
     const at = now();
     const finalized = await store.finalizeDraftCreation({
@@ -477,6 +508,8 @@ export async function createReplyDraft(
         ? {}
         : { providerMessageId: snapshot.providerMessageId }),
       ...(snapshot.providerWebUrl === undefined ? {} : { providerWebUrl: snapshot.providerWebUrl }),
+      ...(snapshot.cc === undefined ? {} : { cc: snapshot.cc }),
+      ...(snapshot.attachments === undefined ? {} : { attachments: snapshot.attachments }),
     };
   } catch (error) {
     const gatewayError = toGatewayFailure(error, correlationId);

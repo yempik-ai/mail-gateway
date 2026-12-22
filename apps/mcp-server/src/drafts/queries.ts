@@ -56,13 +56,18 @@ export async function getDraftStatus(
 
   try {
     const adapter = await adapterForDraft(ctx, record);
-    await withProviderTimeout(
+    const snapshot = await withProviderTimeout(
       adapter.getDraft(record.providerDraftId),
       timeoutMs,
       record.mailboxId,
       correlationId,
     );
-    return { ...summary, ...hint, stillExists: true };
+    return {
+      ...summary,
+      ...hint,
+      stillExists: true,
+      ...(snapshot.cc === undefined ? {} : { cc: snapshot.cc }),
+    };
   } catch (error) {
     const gatewayError = toGatewayFailure(error, correlationId);
     // A provider 404 is an answer, not a failure: the draft was removed from

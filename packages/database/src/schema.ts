@@ -1,5 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
+  bigserial,
   boolean,
   date,
   index,
@@ -307,3 +309,160 @@ export const auditEvents = pgTable('audit_events', {
   providerLatencyMs: numeric('provider_latency_ms', { precision: 12, scale: 3 }),
   metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
 });
+
+/**
+ * Inbox change cursor of one mailbox for MCP Events, plus the claim lease of
+ * the cron tick reading it. `provider` pins the cursor to the adapter that
+ * issued it. See migrations/0009_mail_events.sql.
+ */
+export const mailboxChangeCursors = pgTable('mailbox_change_cursors', {
+  mailboxId: text('mailbox_id')
+    .primaryKey()
+    .references(() => mailboxes.id, { onDelete: 'cascade' }),
+  provider: mailboxProvider('provider').notNull(),
+  cursor: text('cursor'),
+  leaseToken: uuid('lease_token'),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }),
+  polledAt: timestamp('polled_at', { withTimezone: true }),
+  ...timestamps(),
+});
+
+/** Ledger of `email.received` events; `seq` is the global delivery order. */
+export const mailEvents = pgTable(
+  'mail_events',
+  {
+    seq: bigserial('seq', { mode: 'bigint' }).primaryKey(),
+    mailboxId: text('mailbox_id')
+      .notNull()
+      .references(() => mailboxes.id, { onDelete: 'cascade' }),
+    providerMessageId: text('provider_message_id').notNull(),
+    threadId: text('thread_id'),
+    receivedAt: timestamp('received_at', { withTimezone: true }).notNull(),
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique('mail_events_mailbox_message_unique').on(table.mailboxId, table.providerMessageId),
+    index('mail_events_created_at_idx').on(table.createdAt),
+  ],
+);
+
+/** Single row: the highest committed `mail_events.seq`, kept across retention. */
+export const mailEventLedger = pgTable('mail_event_ledger', {
+  singleton: boolean('singleton').primaryKey().default(true),
+  highWaterSeq: bigint('high_water_seq', { mode: 'bigint' }).notNull().default(0n),
+});
+
+/** One webhook subscription of an MCP client to an event. */
+export const mcpEventSubscriptions = pgTable(
+  'mcp_event_subscriptions',
+  {
+    id: text('id').primaryKey(),
+    mcpClientId: text('mcp_client_id')
+      .notNull()
+      .references(() => mcpClients.id, { onDelete: 'cascade' }),
+    authMethod: text('auth_method').$type<'bearer' | 'basic'>().notNull(),
+    name: text('name').notNull(),
+    arguments: jsonb('arguments').$type<Record<string, unknown>>().notNull(),
+    callbackUrl: text('callback_url').notNull(),
+    secretCiphertext: text('secret_ciphertext').notNull(),
+    secretNonce: text('secret_nonce').notNull(),
+    secretAuthTag: text('secret_auth_tag').notNull(),
+    secretKeyVersion: integer('secret_key_version').notNull(),
+    secretFingerprint: text('secret_fingerprint').notNull(),
+    previousSecretCiphertext: text('previous_secret_ciphertext'),
+    previousSecretNonce: text('previous_secret_nonce'),
+    previousSecretAuthTag: text('previous_secret_auth_tag'),
+    previousSecretKeyVersion: integer('previous_secret_key_version'),
+    previousSecretUntil: timestamp('previous_secret_until', { withTimezone: true }),
+    grantVersion: integer('grant_version').notNull().default(1),
+    refreshBefore: timestamp('refresh_before', { withTimezone: true }).notNull(),
+    lastDeliveredSeq: bigint('last_delivered_seq', { mode: 'bigint' }).notNull().default(0n),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+    status: text('status').$type<'active' | 'gone' | 'quarantined'>().notNull().default('active'),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }).notNull(),
+    leaseToken: uuid('lease_token'),
+    leaseUntil: timestamp('lease_until', { withTimezone: true }),
+    ...timestamps(),
+  },
+  (table) => [
+    index('mcp_event_subscriptions_due_idx')
+      .on(table.nextAttemptAt)
+      .where(sql`${table.status} = 'active'`),
+    index('mcp_event_subscriptions_client_url_idx').on(table.mcpClientId, table.callbackUrl),
+  ],
+);
+
+/**
+ * Staged local files uploaded via `prepare_attachment_upload` (ADR 0006).
+ * Bound to the authenticated MCP client and target mailbox; deleted after expiry.
+ */
+export const draftAttachmentUploads = pgTable(
+  'draft_attachment_uploads',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    mcpClientId: text('mcp_client_id')
+      .notNull()
+      .references(() => mcpClients.id, { onDelete: 'cascade' }),
+    mailboxId: text('mailbox_id')
+      .notNull()
+      .references(() => mailboxes.id, { onDelete: 'cascade' }),
+    idempotencyKey: text('idempotency_key'),
+    storageKey: text('storage_key').notNull().unique(),
+    filename: text('filename').notNull(),
+    mimeType: text('mime_type').notNull(),
+    declaredSizeBytes: integer('declared_size_bytes').notNull(),
+    sha256: text('sha256'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    uploadUrlExpiresAt: timestamp('upload_url_expires_at', { withTimezone: true }).notNull(),
+    attachedCount: integer('attached_count').notNull().default(0),
+    lastAttachedAt: timestamp('last_attached_at', { withTimezone: true }),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    ...timestamps(),
+  },
+  (table) => [
+    uniqueIndex('draft_attachment_uploads_idempotency_active_unique')
+      .on(table.mcpClientId, table.mailboxId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL AND ${table.deletedAt} IS NULL`),
+    index('draft_attachment_uploads_mailbox_active_idx')
+      .on(table.mailboxId, table.expiresAt)
+      .where(sql`${table.deletedAt} IS NULL`),
+    index('draft_attachment_uploads_expired_idx')
+      .on(table.expiresAt)
+      .where(sql`${table.deletedAt} IS NULL`),
+    index('draft_attachment_uploads_deleted_idx')
+      .on(table.deletedAt)
+      .where(sql`${table.deletedAt} IS NOT NULL`),
+  ],
+);
+
+/** Mailbox files staged for a client download (ADR 0007): one row per object in the bucket. */
+export const attachmentDownloads = pgTable(
+  'attachment_downloads',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    mcpClientId: text('mcp_client_id')
+      .notNull()
+      .references(() => mcpClients.id, { onDelete: 'cascade' }),
+    mailboxId: text('mailbox_id')
+      .notNull()
+      .references(() => mailboxes.id, { onDelete: 'cascade' }),
+    storageKey: text('storage_key').notNull().unique(),
+    sizeBytes: integer('size_bytes').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    ...timestamps(),
+  },
+  (table) => [
+    index('attachment_downloads_mailbox_active_idx')
+      .on(table.mailboxId, table.expiresAt)
+      .where(sql`${table.deletedAt} IS NULL`),
+    index('attachment_downloads_expired_idx')
+      .on(table.expiresAt)
+      .where(sql`${table.deletedAt} IS NULL`),
+    index('attachment_downloads_deleted_idx')
+      .on(table.deletedAt)
+      .where(sql`${table.deletedAt} IS NOT NULL`),
+  ],
+);

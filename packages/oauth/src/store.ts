@@ -1,5 +1,11 @@
-import { and, eq } from 'drizzle-orm';
-import { mailboxes, oauthConnections, oauthTokenVersions, type Database } from '@yempik/database';
+import { and, desc, eq, sql } from 'drizzle-orm';
+import {
+  boundedTransaction,
+  mailboxes,
+  oauthConnections,
+  oauthTokenVersions,
+  type Database,
+} from '@yempik/database';
 import type { EncryptedToken } from '@yempik/security';
 
 export type OAuthProvider = 'gmail' | 'microsoft' | 'zoho';
@@ -22,6 +28,30 @@ export interface CompleteConnectionInput {
   encryptedRefreshToken: EncryptedToken;
 }
 
+export interface RotatedRefreshToken {
+  provider: OAuthProvider;
+  tokenKind: string;
+  encryptedRefreshToken: EncryptedToken;
+}
+
+export interface MarkTokenRefreshedOptions {
+  bounded?: boolean;
+  /**
+   * Replacement refresh token issued by the provider during refresh (Microsoft
+   * Entra ID issues a fresh refresh token with a reset 90-day inactivity window
+   * on every refresh; reusing the original token expires at 90 days with
+   * AADSTS700082 even under continuous use).
+   */
+  rotatedRefreshToken?: RotatedRefreshToken;
+}
+
+/**
+ * Retired token rows kept per `(oauth_connection_id, token_kind)` after
+ * rotation: enough for recent forensic inspection without letting hourly
+ * refreshes bloat `oauth_token_versions` unboundedly.
+ */
+const RETAINED_RETIRED_TOKEN_VERSIONS = 5;
+
 export interface OAuthStore {
   getMailbox(mailboxId: string): Promise<OAuthMailbox | undefined>;
   completeConnection(input: CompleteConnectionInput): Promise<void>;
@@ -32,7 +62,15 @@ export interface OAuthStore {
     provider: OAuthProvider,
     tokenKind: string,
   ): Promise<EncryptedToken | undefined>;
-  markTokenRefreshed(mailboxId: string): Promise<void>;
+  /**
+   * Records the refresh time and, when the provider issued a replacement
+   * refresh token, atomically retires the previous active version and stores
+   * the new one. `bounded` (callers under a deadline: the event worker) runs
+   * it with transaction-local lock and statement timeouts, so a locked row
+   * cannot hold the connection; ordinary traffic waits for the lock as it
+   * always did.
+   */
+  markTokenRefreshed(mailboxId: string, options?: MarkTokenRefreshedOptions): Promise<void>;
 }
 
 export function createDrizzleOAuthStore(database: Database): OAuthStore {
@@ -198,6 +236,7 @@ export function createDrizzleOAuthStore(database: Database): OAuthStore {
             eq(oauthTokenVersions.tokenKind, tokenKind),
           ),
         )
+        .orderBy(desc(oauthTokenVersions.createdAt))
         .limit(1);
       const token = rows[0];
       if (!token) return undefined;
@@ -209,11 +248,91 @@ export function createDrizzleOAuthStore(database: Database): OAuthStore {
       };
     },
 
-    async markTokenRefreshed(mailboxId) {
-      await database
-        .update(mailboxes)
-        .set({ lastTokenRefreshAt: new Date(), updatedAt: new Date() })
-        .where(eq(mailboxes.id, mailboxId));
+    async markTokenRefreshed(mailboxId, options) {
+      const rotated = options?.rotatedRefreshToken;
+      if (!rotated) {
+        if (options?.bounded !== true) {
+          await database
+            .update(mailboxes)
+            .set({ lastTokenRefreshAt: new Date(), updatedAt: new Date() })
+            .where(eq(mailboxes.id, mailboxId));
+          return;
+        }
+        // Under a deadline: a lock on the mailbox row (the dashboard editing
+        // it) fails this update on the server after the lock timeout instead of
+        // holding the connection, which on Vercel is the only one.
+        await boundedTransaction(database, async (tx) => {
+          await tx
+            .update(mailboxes)
+            .set({ lastTokenRefreshAt: new Date(), updatedAt: new Date() })
+            .where(eq(mailboxes.id, mailboxId));
+        });
+        return;
+      }
+
+      const persistRotation = async (tx: Parameters<Parameters<Database['transaction']>[0]>[0]) => {
+        const now = new Date();
+        // Lock the connection row first (same order as completeConnection and
+        // markConnectionRevoked: oauth_connections -> oauth_token_versions ->
+        // mailboxes) so concurrent refreshes across serverless instances cannot
+        // leave two active token rows or resurrect a revoked connection.
+        const connectionRows = await tx
+          .select({ id: oauthConnections.id, status: oauthConnections.status })
+          .from(oauthConnections)
+          .where(
+            and(
+              eq(oauthConnections.mailboxId, mailboxId),
+              eq(oauthConnections.provider, rotated.provider),
+            ),
+          )
+          .for('update')
+          .limit(1);
+        const connection = connectionRows[0];
+        if (connection && connection.status === 'connected') {
+          await tx
+            .update(oauthTokenVersions)
+            .set({ active: false, retiredAt: now })
+            .where(
+              and(
+                eq(oauthTokenVersions.oauthConnectionId, connection.id),
+                eq(oauthTokenVersions.tokenKind, rotated.tokenKind),
+                eq(oauthTokenVersions.active, true),
+              ),
+            );
+          await tx.insert(oauthTokenVersions).values({
+            oauthConnectionId: connection.id,
+            ciphertext: rotated.encryptedRefreshToken.ciphertext,
+            nonce: rotated.encryptedRefreshToken.nonce,
+            authTag: rotated.encryptedRefreshToken.authTag,
+            keyVersion: rotated.encryptedRefreshToken.keyVersion,
+            tokenKind: rotated.tokenKind,
+            active: true,
+          });
+          await tx.execute(sql`
+            DELETE FROM ${oauthTokenVersions}
+            WHERE ${oauthTokenVersions.id} IN (
+              SELECT ${oauthTokenVersions.id}
+              FROM ${oauthTokenVersions}
+              WHERE ${oauthTokenVersions.oauthConnectionId} = ${connection.id}
+                AND ${oauthTokenVersions.tokenKind} = ${rotated.tokenKind}
+                AND ${oauthTokenVersions.active} = false
+              ORDER BY ${oauthTokenVersions.retiredAt} DESC NULLS LAST,
+                       ${oauthTokenVersions.createdAt} DESC
+              OFFSET ${RETAINED_RETIRED_TOKEN_VERSIONS}
+            )
+          `);
+        }
+        await tx
+          .update(mailboxes)
+          .set({ lastTokenRefreshAt: now, updatedAt: now })
+          .where(eq(mailboxes.id, mailboxId));
+      };
+
+      if (options?.bounded === true) {
+        await boundedTransaction(database, persistRotation);
+      } else {
+        await database.transaction(persistRotation);
+      }
     },
   };
 }

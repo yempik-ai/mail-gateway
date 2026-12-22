@@ -17,6 +17,14 @@ export const GATEWAY_ERROR_CODES = [
   'INVALID_QUERY',
   'DUPLICATE_DRAFT',
   'MESSAGE_NOT_FOUND',
+  /** The message exists but has no attachment with that id. */
+  'ATTACHMENT_NOT_FOUND',
+  /** The draft's files would exceed MAX_DRAFT_ATTACHMENT_BYTES; nothing was changed. */
+  'ATTACHMENT_TOO_LARGE',
+  /** A staged local attachment upload passed its expiry time; prepare a new upload. */
+  'ATTACHMENT_UPLOAD_EXPIRED',
+  /** A staged local attachment upload has no complete object in storage yet. */
+  'ATTACHMENT_UPLOAD_INCOMPLETE',
   'THREAD_NOT_FOUND',
   'DRAFT_NOT_FOUND',
   'SEND_STATUS_UNKNOWN',
@@ -40,6 +48,12 @@ export interface GatewayErrorOptions {
   retryAfterSeconds?: number;
   correlationId: string;
   cause?: unknown;
+  /**
+   * Set by `sendDraft` when it failed before the delivery request left the
+   * gateway (preparing the files, reading the draft): nothing can have been
+   * delivered, so the send is a definitive failure, never SEND_STATUS_UNKNOWN.
+   */
+  deliveryNotAttempted?: true;
 }
 
 export class GatewayError extends Error {
@@ -47,6 +61,7 @@ export class GatewayError extends Error {
   readonly retryable: boolean;
   readonly retryAfterSeconds?: number;
   readonly correlationId: string;
+  readonly deliveryNotAttempted?: true;
 
   constructor(code: GatewayErrorCode, message: string, options: GatewayErrorOptions) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
@@ -57,6 +72,7 @@ export class GatewayError extends Error {
     if (options.retryAfterSeconds !== undefined) {
       this.retryAfterSeconds = options.retryAfterSeconds;
     }
+    if (options.deliveryNotAttempted === true) this.deliveryNotAttempted = true;
   }
 
   toJSON(): Record<string, unknown> {
@@ -92,6 +108,10 @@ export const GATEWAY_ERROR_DEFINITIONS: Readonly<Record<GatewayErrorCode, Gatewa
     INVALID_QUERY: { httpStatus: 400, retryable: false },
     DUPLICATE_DRAFT: { httpStatus: 409, retryable: false },
     MESSAGE_NOT_FOUND: { httpStatus: 404, retryable: false },
+    ATTACHMENT_NOT_FOUND: { httpStatus: 404, retryable: false },
+    ATTACHMENT_TOO_LARGE: { httpStatus: 413, retryable: false },
+    ATTACHMENT_UPLOAD_EXPIRED: { httpStatus: 410, retryable: false },
+    ATTACHMENT_UPLOAD_INCOMPLETE: { httpStatus: 409, retryable: false },
     THREAD_NOT_FOUND: { httpStatus: 404, retryable: false },
     DRAFT_NOT_FOUND: { httpStatus: 404, retryable: false },
     SEND_STATUS_UNKNOWN: { httpStatus: 409, retryable: false },

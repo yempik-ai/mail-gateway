@@ -1,11 +1,21 @@
 import {
   appendQuotedOriginal,
+  malformedProviderResponse,
+  readProviderJson,
   GatewayError,
   parseAddressHeader,
   parseHeaderDateIso,
   parseReferences,
+  assertAttachmentDownloadSize,
+  assertDraftAttachmentBudget,
+  DRAFT_FILE_COPY_DEADLINE_MS,
+  attachmentNotFound,
   type AccessTokenProvider,
+  type DraftAttachmentReference,
+  type DraftAttachmentSummary,
+  type DraftUploadedAttachment,
   type GatewayErrorCode,
+  type InboxChanges,
   type MailDraftAdapter,
   type MailProviderAdapter,
   type NormalizedEmail,
@@ -19,11 +29,28 @@ import {
   type ProviderSendReceipt,
   type ProviderSendingIdentity,
 } from '@yempik/core';
+import { randomUUID } from 'node:crypto';
+import {
+  appendAttachmentsToRawMime,
+  listFileParts,
+  mixedBody,
+  type GmailFilePart,
+  type MimeAttachment,
+} from './attachments.js';
+
+export { appendAttachmentsToRawMime, listFileParts, type MimeAttachment } from './attachments.js';
 
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
+const GMAIL_UPLOAD_BASE = 'https://gmail.googleapis.com/upload/gmail/v1/users/me';
 const GMAIL_WEB_BASE = 'https://mail.google.com/mail/u/0/#all';
 const GMAIL_DRAFT_WEB_BASE = 'https://mail.google.com/mail/u/0/#drafts';
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Raw MIME size from which a draft is saved through the upload URI. Gmail caps
+ * the JSON `raw` field near 5 MB (undocumented; base64 adds a third), while
+ * the upload URI accepts message/rfc822 up to 35 MB.
+ */
+const UPLOAD_THRESHOLD_BYTES = 1024 * 1024;
 const DEFAULT_RESULT_LIMIT = 20;
 const MAX_RESULT_LIMIT = 100;
 
@@ -56,9 +83,11 @@ interface GmailHeader {
 interface GmailBody {
   attachmentId?: string;
   data?: string;
+  size?: number;
 }
 
 interface GmailMessagePart {
+  partId?: string;
   mimeType?: string;
   filename?: string;
   headers?: GmailHeader[];
@@ -96,6 +125,113 @@ interface GmailDraftList {
   nextPageToken?: string;
 }
 
+interface GmailHistoryList {
+  history?: { id?: string; messagesAdded?: { message?: GmailMessage }[] }[];
+  nextPageToken?: string;
+  historyId?: string;
+}
+
+/** History records per `listInboxChanges` call: one page. */
+const HISTORY_PAGE_SIZE = 100;
+/** Messages hydrated per call; the rest waits for the next read. */
+const MAX_INBOX_CHANGES = 100;
+const METADATA_BATCH_SIZE = 20;
+
+/** Gmail history ids are unsigned 64-bit integers, written in decimal. */
+const MAX_HISTORY_ID = 18_446_744_073_709_551_615n;
+
+/**
+ * True for a history id Gmail can have issued: decimal digits, 1 to 2^64-1
+ * (compared as a BigInt). Checked wherever an id enters or resumes a cursor.
+ */
+function isHistoryId(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{1,20}$/u.test(value)) return false;
+  const id = BigInt(value);
+  return id >= 1n && id <= MAX_HISTORY_ID;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+}
+
+/**
+ * A validated history page. Anything else is malformed: a page is committed
+ * as a cursor, so a shape it cannot vouch for must fail the read.
+ */
+function parseHistoryPage(payload: unknown, correlationId: string): GmailHistoryList {
+  const malformed = () =>
+    malformedProviderResponse('Gmail', 'a malformed history page', correlationId);
+  if (!isRecord(payload)) throw malformed();
+  const { history, nextPageToken, historyId } = payload;
+  // A token is stored to resume from: an empty one would resume nowhere.
+  if (nextPageToken !== undefined && (typeof nextPageToken !== 'string' || nextPageToken === '')) {
+    throw malformed();
+  }
+  // Both ids become the next cursor: they must be history ids.
+  if (historyId !== undefined && !isHistoryId(historyId)) throw malformed();
+  if (history !== undefined && !Array.isArray(history)) throw malformed();
+  const records = ((history as unknown[] | undefined) ?? []).map((record) => {
+    if (!isRecord(record) || !isHistoryId(record.id)) throw malformed();
+    const added = record.messagesAdded;
+    if (added !== undefined && !Array.isArray(added)) throw malformed();
+    return {
+      id: record.id,
+      messagesAdded: ((added as unknown[] | undefined) ?? []).map((entry) => {
+        const message = isRecord(entry) ? entry.message : undefined;
+        if (!isRecord(message) || typeof message.id !== 'string' || message.id === '') {
+          throw malformed();
+        }
+        const labelIds = message.labelIds;
+        if (labelIds !== undefined && !isStringArray(labelIds)) throw malformed();
+        return { message: { id: message.id, ...(labelIds === undefined ? {} : { labelIds }) } };
+      }),
+    };
+  });
+  return {
+    history: records,
+    ...(nextPageToken === undefined ? {} : { nextPageToken }),
+    ...(historyId === undefined ? {} : { historyId }),
+  };
+}
+
+/**
+ * Where a history read resumes. Usually a bare historyId (the last record
+ * taken). A page that carries a continuation token but no record to
+ * checkpoint is resumed by that token, which Gmail ties to the
+ * startHistoryId it was issued for, so both are stored together.
+ */
+interface HistoryPosition {
+  startHistoryId: string;
+  pageToken?: string;
+}
+
+function encodeHistoryPosition(position: HistoryPosition): string {
+  return position.pageToken === undefined
+    ? position.startHistoryId
+    : Buffer.from(JSON.stringify(position), 'utf8').toString('base64url');
+}
+
+/** Undefined when the value is not a position this adapter wrote. */
+function parseHistoryPosition(value: string): HistoryPosition | undefined {
+  if (isHistoryId(value)) return { startHistoryId: value };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const { startHistoryId, pageToken } = parsed;
+  if (!isHistoryId(startHistoryId)) return undefined;
+  if (typeof pageToken !== 'string' || pageToken.length === 0) return undefined;
+  return { startHistoryId, pageToken };
+}
+
+/** Gmail answered 404 to a `startHistoryId` it no longer keeps. */
+class HistoryCursorExpired extends Error {
+  override readonly name = 'HistoryCursorExpired';
+}
+
 interface GmailSendAs {
   sendAsEmail?: string;
   displayName?: string;
@@ -105,6 +241,12 @@ interface GmailSendAs {
 
 interface GmailSendAsList {
   sendAs?: GmailSendAs[];
+}
+
+/** A file part and the message of this mailbox it belongs to. */
+interface SourcedFilePart {
+  messageId: string;
+  part: GmailFilePart;
 }
 
 type NotFoundCode = Extract<
@@ -124,6 +266,8 @@ interface MimeMessageOptions {
   replyTo?: string;
   inReplyTo?: string;
   references?: string[];
+  /** Files to attach; the message becomes multipart/mixed when there is one. */
+  attachments?: readonly MimeAttachment[];
 }
 
 function crlf(value: string): string {
@@ -213,15 +357,86 @@ function alternativeBoundary(textBody: string, htmlBody: string): string {
   return `yempik-alternative-${seed || 'empty'}`;
 }
 
-/** Builds a deterministic UTF-8 MIME message without performing I/O. */
+/**
+ * The body entity of a message: the Content-Type lines that describe it and
+ * the encoded body below them. A text and an HTML part become one
+ * multipart/alternative; a single part is sent as is.
+ */
+function bodyEntity(options: Pick<MimeMessageOptions, 'textBody' | 'htmlBody'>): {
+  headers: string[];
+  body: string;
+} {
+  const hasText = options.textBody !== undefined;
+  const hasHtml = options.htmlBody !== undefined;
+  if (hasText && hasHtml) {
+    const textBody = encodeQuotedPrintable(options.textBody ?? '');
+    const htmlBody = encodeQuotedPrintable(options.htmlBody ?? '');
+    const boundary = alternativeBoundary(textBody, htmlBody);
+    return {
+      headers: [`Content-Type: multipart/alternative; boundary="${boundary}"`],
+      body: [
+        `--${boundary}`,
+        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Transfer-Encoding: quoted-printable',
+        '',
+        textBody,
+        `--${boundary}`,
+        'Content-Type: text/html; charset=UTF-8',
+        'Content-Transfer-Encoding: quoted-printable',
+        '',
+        htmlBody,
+        `--${boundary}--`,
+        '',
+      ].join('\r\n'),
+    };
+  }
+
+  const contentType = hasHtml ? 'text/html' : 'text/plain';
+  return {
+    headers: [
+      `Content-Type: ${contentType}; charset=UTF-8`,
+      'Content-Transfer-Encoding: quoted-printable',
+    ],
+    body: encodeQuotedPrintable(hasHtml ? (options.htmlBody ?? '') : (options.textBody ?? '')),
+  };
+}
+
+/** Longest header line RFC 5322 recommends; an address list folds to stay within it. */
+const ADDRESS_HEADER_LINE_LENGTH = 78;
+
+/**
+ * A `To:` or `Cc:` header. A list that does not fit one line is folded after a
+ * comma (CRLF and a space), so many long addresses never exceed the 998-octet
+ * line limit of RFC 5322.
+ */
+function addressHeader(name: 'To' | 'Cc', addresses: readonly string[]): string {
+  const lines = [`${name}:`];
+  addresses.forEach((address, index) => {
+    const piece = index < addresses.length - 1 ? `${address},` : address;
+    const current = lines[lines.length - 1] ?? '';
+    const fits = current.length + 1 + piece.length <= ADDRESS_HEADER_LINE_LENGTH;
+    // The first address always stays on the header's own line.
+    if (index === 0 || fits) {
+      lines[lines.length - 1] = `${current} ${piece}`;
+    } else {
+      lines.push(` ${piece}`);
+    }
+  });
+  return lines.join('\r\n');
+}
+
+/**
+ * Builds a deterministic UTF-8 MIME message without performing I/O. With
+ * files, the body entity becomes the first part of a multipart/mixed.
+ */
 export function buildMimeMessage(options: MimeMessageOptions): string {
   const headers = [
     ...(options.from === undefined
       ? []
       : [`From: ${mimeFromHeader(options.from, options.fromDisplayName)}`]),
-    `To: ${options.to.join(', ')}`,
+    addressHeader('To', options.to),
   ];
-  if (options.cc && options.cc.length > 0) headers.push(`Cc: ${options.cc.join(', ')}`);
+  if (options.cc && options.cc.length > 0) headers.push(addressHeader('Cc', options.cc));
   if (options.replyTo) headers.push(`Reply-To: ${options.replyTo}`);
   headers.push(`Subject: ${mimeSubject(options.subject)}`);
   if (options.inReplyTo) headers.push(`In-Reply-To: ${options.inReplyTo}`);
@@ -230,40 +445,13 @@ export function buildMimeMessage(options: MimeMessageOptions): string {
   }
   headers.push('MIME-Version: 1.0');
 
-  const hasText = options.textBody !== undefined;
-  const hasHtml = options.htmlBody !== undefined;
-  if (hasText && hasHtml) {
-    const textBody = encodeQuotedPrintable(options.textBody ?? '');
-    const htmlBody = encodeQuotedPrintable(options.htmlBody ?? '');
-    const boundary = alternativeBoundary(textBody, htmlBody);
-    headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
-    return [
-      ...headers,
-      '',
-      `--${boundary}`,
-      'Content-Type: text/plain; charset=UTF-8',
-      'Content-Transfer-Encoding: quoted-printable',
-      '',
-      textBody,
-      `--${boundary}`,
-      'Content-Type: text/html; charset=UTF-8',
-      'Content-Transfer-Encoding: quoted-printable',
-      '',
-      htmlBody,
-      `--${boundary}--`,
-      '',
-    ].join('\r\n');
+  const entity = bodyEntity(options);
+  const attachments = options.attachments ?? [];
+  if (attachments.length === 0) {
+    return [...headers, ...entity.headers, '', entity.body].join('\r\n');
   }
-
-  const contentType = hasHtml ? 'text/html' : 'text/plain';
-  const body = encodeQuotedPrintable(hasHtml ? (options.htmlBody ?? '') : (options.textBody ?? ''));
-  return [
-    ...headers,
-    `Content-Type: ${contentType}; charset=UTF-8`,
-    'Content-Transfer-Encoding: quoted-printable',
-    '',
-    body,
-  ].join('\r\n');
+  const mixed = mixedBody([...entity.headers, '', entity.body].join('\r\n'), attachments);
+  return [...headers, mixed.contentType, '', mixed.body].join('\r\n');
 }
 
 function formatGmailDate(value: string): string {
@@ -522,7 +710,16 @@ function quoteGmailOriginal(
   };
 }
 
-function normalizeMessage(message: GmailMessage, mailboxId: string): NormalizedEmail {
+/**
+ * `withAttachments`: list the message's files, for a `format=full` body read.
+ * The attachment id is Gmail's part id, which stays the same for a message,
+ * whereas Gmail's own attachmentId changes from one read to the next.
+ */
+function normalizeMessage(
+  message: GmailMessage,
+  mailboxId: string,
+  withAttachments = false,
+): NormalizedEmail {
   const messageId = message.id ?? '';
   const headers = headersByName(message.payload);
   const labels = [...(message.labelIds ?? [])];
@@ -544,6 +741,17 @@ function normalizeMessage(message: GmailMessage, mailboxId: string): NormalizedE
     isRead: !labels.includes('UNREAD'),
     isDraft: labels.includes('DRAFT'),
     hasAttachments: mime.hasAttachments,
+    ...(withAttachments
+      ? {
+          attachments: listFileParts(message.payload).map((part) => ({
+            attachmentId: part.partId,
+            filename: part.filename,
+            mimeType: part.mimeType,
+            inline: part.inline,
+            ...(part.size === undefined ? {} : { size: part.size }),
+          })),
+        }
+      : {}),
     folderIds: [...labels],
     labelIds: labels,
     references: parseReferences(headers.get('references')),
@@ -606,12 +814,25 @@ function metadataSearchParameters(): URLSearchParams {
   return parameters;
 }
 
-function encodeRawMime(message: string): string {
-  return Buffer.from(message, 'utf8').toString('base64url');
+/**
+ * A draft's existing raw MIME is handled as a binary ('latin1') string: one
+ * character per octet, so an 8bit part in any charset survives a decode and
+ * re-encode byte for byte. Text the gateway writes into such a string (a
+ * replaced header, which may hold a UTF-8 address) goes in through
+ * `utf8Octets`; a message the gateway builds itself is encoded as UTF-8.
+ */
+function decodeRawMime(message: string): string {
+  return Buffer.from(message, 'base64url').toString('latin1');
 }
 
-function decodeRawMime(message: string): string {
-  return Buffer.from(message, 'base64url').toString('utf8');
+/** UTF-8 text as a binary string: the octets of its UTF-8 encoding, one character each. */
+function utf8Octets(text: string): string {
+  return Buffer.from(text, 'utf8').toString('latin1');
+}
+
+/** The headers of a raw message read as text: header values are UTF-8, unlike the body octets. */
+function rawMimeHeaders(raw: string): Map<string, string> {
+  return rawHeadersByName(Buffer.from(raw, 'latin1').toString('utf8'));
 }
 
 function rawHeadersByName(message: string): Map<string, string> {
@@ -633,24 +854,30 @@ function rawHeadersByName(message: string): Map<string, string> {
   return headers;
 }
 
-/** Rewrites only selected headers while preserving the existing MIME body and attachments. */
-function replaceRawMimeHeaders(message: string, replacements: ReadonlyMap<string, string>): string {
+/**
+ * Rewrites only selected headers while preserving the existing MIME body and
+ * attachments. A `null` replacement removes that header.
+ */
+function replaceRawMimeHeaders(
+  message: string,
+  replacements: ReadonlyMap<string, string | null>,
+): string {
   const normalized = crlf(message);
   const separator = normalized.indexOf('\r\n\r\n');
   if (separator < 0) return normalized;
   const blocks = normalized.slice(0, separator).split(/\r\n(?=[^ \t])/u);
   const replaced = new Set<string>();
-  const headers = blocks.map((block) => {
+  const headers = blocks.flatMap((block) => {
     const colon = block.indexOf(':');
-    if (colon <= 0) return block;
+    if (colon <= 0) return [block];
     const key = block.slice(0, colon).toLowerCase();
     const replacement = replacements.get(key);
-    if (replacement === undefined) return block;
+    if (replacement === undefined) return [block];
     replaced.add(key);
-    return replacement;
+    return replacement === null ? [] : [replacement];
   });
   for (const [key, replacement] of replacements) {
-    if (!replaced.has(key)) headers.push(replacement);
+    if (!replaced.has(key) && replacement !== null) headers.push(replacement);
   }
   return `${headers.join('\r\n')}${normalized.slice(separator)}`;
 }
@@ -658,7 +885,7 @@ function replaceRawMimeHeaders(message: string, replacements: ReadonlyMap<string
 function draftSnapshot(
   draft: GmailDraft,
   requestedId: string,
-  fallback: { subject?: string; to?: string[]; threadId?: string } = {},
+  fallback: { subject?: string; to?: string[]; cc?: string[]; threadId?: string } = {},
 ): ProviderDraftSnapshot {
   const message = draft.message;
   const headers = headersByName(message?.payload);
@@ -669,6 +896,8 @@ function draftSnapshot(
   const from = parseAddressHeader(headers.get('from'))[0]?.address;
   const parsedTo = parseAddressHeader(headers.get('to')).map((address) => address.address);
   const to = parsedTo.length > 0 ? parsedTo : fallback.to;
+  const parsedCc = parseAddressHeader(headers.get('cc')).map((address) => address.address);
+  const cc = parsedCc.length > 0 ? parsedCc : (fallback.cc ?? []);
 
   return {
     providerDraftId: draft.id ?? requestedId,
@@ -681,6 +910,7 @@ function draftSnapshot(
     ...(subject === undefined ? {} : { subject }),
     ...(from === undefined ? {} : { from }),
     ...(to === undefined ? {} : { to }),
+    ...(cc.length === 0 ? {} : { cc }),
   };
 }
 
@@ -700,6 +930,50 @@ function uniqueAddresses(
   return unique;
 }
 
+/** Sum of the sizes Gmail reports for file parts; a missing size counts as 0. */
+function reportedBytes(files: readonly SourcedFilePart[]): number {
+  return files.reduce((total, file) => total + (file.part.size ?? 0), 0);
+}
+
+function fileSummary(file: {
+  filename: string;
+  mimeType: string;
+  size?: number | undefined;
+}): DraftAttachmentSummary {
+  return {
+    filename: file.filename,
+    mimeType: file.mimeType,
+    ...(file.size === undefined ? {} : { size: file.size }),
+  };
+}
+
+function downloadedSummary(file: MimeAttachment): DraftAttachmentSummary {
+  return fileSummary({ ...file, size: file.data.length });
+}
+
+function toMimeAttachments(
+  files: readonly DraftUploadedAttachment[] | undefined,
+): MimeAttachment[] {
+  return (files ?? []).map((file) => ({
+    filename: file.filename,
+    mimeType: file.mimeType,
+    data: Buffer.from(file.data),
+  }));
+}
+
+function mimeAttachmentBytes(files: readonly MimeAttachment[]): number {
+  return files.reduce((total, file) => total + file.data.length, 0);
+}
+
+/** Adds the files a create call attached to its snapshot; nothing when it attached none. */
+function withAttachmentSummary(
+  snapshot: ProviderDraftSnapshot,
+  files: readonly MimeAttachment[],
+  requested: number,
+): ProviderDraftSnapshot {
+  return requested === 0 ? snapshot : { ...snapshot, attachments: files.map(downloadedSummary) };
+}
+
 export function createGmailAdapter(options: {
   mailboxId: string;
   emailAddress: string;
@@ -709,7 +983,9 @@ export function createGmailAdapter(options: {
   fetchImpl?: typeof fetch;
 }): MailProviderAdapter &
   MailDraftAdapter &
-  Required<Pick<MailProviderAdapter, 'listSendingIdentities'>> {
+  Required<
+    Pick<MailProviderAdapter, 'listSendingIdentities' | 'listInboxChanges' | 'readAttachment'>
+  > {
   const adapterOptions: GmailAdapterOptions = options;
   const fetchImpl = adapterOptions.fetchImpl ?? fetch;
 
@@ -720,27 +996,71 @@ export function createGmailAdapter(options: {
       notFoundCode?: NotFoundCode;
       method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
       body?: unknown;
+      /** A 404 means the history cursor expired, not a missing resource. */
+      historyCursor?: boolean;
+      /** The caller's deadline, on top of the per-request timeout. */
+      signal?: AbortSignal | undefined;
+      /**
+       * Set only by the event worker (listInboxChanges): a success body must
+       * be read in full, because its page becomes a cursor. Every other call
+       * reads its body leniently, exactly as before MCP Events.
+       */
+      eventRead?: boolean;
+      /**
+       * Send through the upload URI as one multipart/related body (JSON
+       * metadata, then the message/rfc822 bytes) instead of a JSON body.
+       */
+      upload?: { boundary: string; content: Buffer };
+      /**
+       * The call moves file bytes: `signal` (the copy deadline) is its only
+       * deadline, instead of the 15 s per-request timeout.
+       */
+      transfer?: boolean;
     } = {},
   ): Promise<T> {
-    const { accessToken } = await adapterOptions.tokenProvider.getAccessToken(
-      adapterOptions.mailboxId,
-      adapterOptions.correlationId,
-    );
-    const url = new URL(`${GMAIL_API_BASE}${pathname}`);
+    // A deadline reaches the token provider only when the caller has one.
+    const { accessToken } =
+      requestOptions.signal === undefined
+        ? await adapterOptions.tokenProvider.getAccessToken(
+            adapterOptions.mailboxId,
+            adapterOptions.correlationId,
+          )
+        : await adapterOptions.tokenProvider.getAccessToken(
+            adapterOptions.mailboxId,
+            adapterOptions.correlationId,
+            { signal: requestOptions.signal },
+          );
+    const upload = requestOptions.upload;
+    const url = new URL(`${upload === undefined ? GMAIL_API_BASE : GMAIL_UPLOAD_BASE}${pathname}`);
     if (requestOptions.parameters) url.search = requestOptions.parameters.toString();
+    if (upload !== undefined) url.searchParams.set('uploadType', 'multipart');
 
     const requestHeaders: Record<string, string> = {
       authorization: `Bearer ${accessToken}`,
-      ...(requestOptions.body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...(upload === undefined
+        ? requestOptions.body === undefined
+          ? {}
+          : { 'content-type': 'application/json' }
+        : { 'content-type': `multipart/related; boundary=${upload.boundary}` }),
     };
+    const deadlines = [
+      ...(requestOptions.transfer === true ? [] : [AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+      ...(requestOptions.signal === undefined ? [] : [requestOptions.signal]),
+    ];
+    const requestBody =
+      upload === undefined
+        ? requestOptions.body === undefined
+          ? {}
+          : { body: JSON.stringify(requestOptions.body) }
+        : { body: upload.content };
 
     let response: Response;
     try {
       response = await fetchImpl(url, {
         method: requestOptions.method ?? 'GET',
         headers: requestHeaders,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        ...(requestOptions.body === undefined ? {} : { body: JSON.stringify(requestOptions.body) }),
+        signal: AbortSignal.any(deadlines),
+        ...requestBody,
       });
     } catch (error) {
       throw gatewayError(
@@ -752,7 +1072,15 @@ export function createGmailAdapter(options: {
       );
     }
 
-    const payload = await readJson(response);
+    // The event worker reads a success body in full or fails: a body cut
+    // off after the headers must never become a committed empty page.
+    const payload =
+      response.ok && requestOptions.eventRead === true
+        ? await readProviderJson(response, 'Gmail', adapterOptions.correlationId)
+        : await readJson(response);
+    if (response.status === 404 && requestOptions.historyCursor === true) {
+      throw new HistoryCursorExpired('Gmail history cursor expired');
+    }
     if (!response.ok) {
       throw responseError(
         response,
@@ -764,15 +1092,180 @@ export function createGmailAdapter(options: {
     return payload as T;
   }
 
-  async function getMessage(messageId: string, includeBody: boolean): Promise<NormalizedEmail> {
+  /** `eventRead`: the event worker's strict read, with the caller's deadline. */
+  async function getMessage(
+    messageId: string,
+    includeBody: boolean,
+    eventRead?: { signal: AbortSignal | undefined },
+  ): Promise<NormalizedEmail> {
     const parameters = includeBody
       ? new URLSearchParams({ format: 'full' })
       : metadataSearchParameters();
     const message = await request<GmailMessage>(`/messages/${encodeURIComponent(messageId)}`, {
       parameters,
       notFoundCode: 'MESSAGE_NOT_FOUND',
+      ...(eventRead === undefined ? {} : { signal: eventRead.signal, eventRead: true }),
     });
-    return normalizeMessage(message, adapterOptions.mailboxId);
+    // The event announces this id: an answer without it is not that message.
+    if (eventRead !== undefined && (!isRecord(message) || message.id !== messageId)) {
+      throw malformedProviderResponse(
+        'Gmail',
+        'a message without the requested id',
+        adapterOptions.correlationId,
+      );
+    }
+    return normalizeMessage(message, adapterOptions.mailboxId, includeBody);
+  }
+
+  /** A `format=full` message of this mailbox: its headers, bodies and file parts. */
+  async function getFullMessage(messageId: string, signal?: AbortSignal): Promise<GmailMessage> {
+    return request<GmailMessage>(`/messages/${encodeURIComponent(messageId)}`, {
+      parameters: new URLSearchParams({ format: 'full' }),
+      notFoundCode: 'MESSAGE_NOT_FOUND',
+      signal,
+    });
+  }
+
+  /**
+   * Finds the file part behind every reference, reading each source message
+   * once. Nothing is downloaded yet: the sizes Gmail reports are checked
+   * against the draft limit first.
+   */
+  async function resolveFileReferences(
+    references: readonly DraftAttachmentReference[],
+    signal?: AbortSignal,
+  ): Promise<SourcedFilePart[]> {
+    const messages = new Map<string, Promise<GmailMessage>>();
+    const readOnce = (messageId: string) => {
+      const pending = messages.get(messageId) ?? getFullMessage(messageId, signal);
+      messages.set(messageId, pending);
+      return pending;
+    };
+    return Promise.all(
+      references.map(async (reference) => {
+        const message = await readOnce(reference.messageId);
+        const part = listFileParts(message.payload).find(
+          (file) => file.partId === reference.attachmentId,
+        );
+        if (part === undefined) {
+          throw attachmentNotFound(
+            reference.messageId,
+            reference.attachmentId,
+            adapterOptions.correlationId,
+          );
+        }
+        return { messageId: reference.messageId, part };
+      }),
+    );
+  }
+
+  /**
+   * The bytes of one file part: one attachments.get call when Gmail gave an
+   * attachmentId, the inline `data` only when it did not (an inline `data`
+   * of "" beside an attachmentId is not the file). The decoded length must
+   * match the size Gmail reported.
+   */
+  async function downloadFilePart(
+    { messageId, part }: SourcedFilePart,
+    signal: AbortSignal,
+  ): Promise<MimeAttachment> {
+    const data =
+      part.gmailAttachmentId === undefined
+        ? part.data
+        : (
+            await request<{ data?: unknown }>(
+              `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(part.gmailAttachmentId)}`,
+              { notFoundCode: 'MESSAGE_NOT_FOUND', signal, transfer: true },
+            )
+          ).data;
+    if (typeof data !== 'string') {
+      throw malformedProviderResponse(
+        'Gmail',
+        'an attachment without content',
+        adapterOptions.correlationId,
+      );
+    }
+    const bytes = Buffer.from(data, 'base64url');
+    if (part.size !== undefined && bytes.length !== part.size) {
+      throw malformedProviderResponse(
+        'Gmail',
+        'an attachment whose size differs from the reported size',
+        adapterOptions.correlationId,
+      );
+    }
+    return { filename: part.filename, mimeType: part.mimeType, data: bytes };
+  }
+
+  /**
+   * Checks the draft's files against the size limit with the sizes Gmail
+   * reports, downloads them, and checks again with the real byte counts.
+   * `keptBytes` counts files the draft keeps without a download. Throws
+   * before anything is written to the draft. `signal` is the call's copy
+   * deadline, shared by every download.
+   */
+  async function downloadWithinBudget(
+    files: readonly SourcedFilePart[],
+    signal: AbortSignal,
+    keptBytes = 0,
+  ): Promise<MimeAttachment[]> {
+    assertDraftAttachmentBudget(keptBytes + reportedBytes(files), adapterOptions.correlationId);
+    const downloaded = await Promise.all(files.map((file) => downloadFilePart(file, signal)));
+    assertDraftAttachmentBudget(
+      keptBytes + downloaded.reduce((total, file) => total + file.data.length, 0),
+      adapterOptions.correlationId,
+    );
+    return downloaded;
+  }
+
+  /**
+   * Creates (POST) or replaces (PUT) a draft. A small message goes as base64
+   * JSON; a large one through the upload URI as message/rfc822, which Gmail
+   * accepts up to 35 MB. `mime` holds the message octets. `signal` is the
+   * call's copy deadline; the upload has no other.
+   */
+  async function saveDraft(
+    method: 'POST' | 'PUT',
+    pathname: string,
+    mime: Buffer,
+    threadId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<GmailDraft> {
+    const notFound = method === 'PUT' ? { notFoundCode: 'DRAFT_NOT_FOUND' as const } : {};
+    const metadata = { message: threadId === undefined ? {} : { threadId } };
+    if (mime.length < UPLOAD_THRESHOLD_BYTES) {
+      return request<GmailDraft>(pathname, {
+        method,
+        body: { message: { raw: mime.toString('base64url'), ...metadata.message } },
+        signal,
+        ...notFound,
+      });
+    }
+    const boundary = `yempik_upload_${randomUUID()}`;
+    const part = (text: string) => Buffer.from(`${text}\r\n`, 'utf8');
+    return request<GmailDraft>(pathname, {
+      method,
+      upload: {
+        boundary,
+        content: Buffer.concat([
+          part(
+            [
+              `--${boundary}`,
+              'Content-Type: application/json; charset=UTF-8',
+              '',
+              JSON.stringify(metadata),
+              `--${boundary}`,
+              'Content-Type: message/rfc822',
+              '',
+            ].join('\r\n'),
+          ),
+          mime,
+          part(`\r\n--${boundary}--`),
+        ]),
+      },
+      signal,
+      transfer: true,
+      ...notFound,
+    });
   }
 
   return {
@@ -813,6 +1306,105 @@ export function createGmailAdapter(options: {
       return getMessage(messageId, readOptions?.includeBody === true);
     },
 
+    async listInboxChanges(cursor, changeOptions): Promise<InboxChanges> {
+      const signal = changeOptions?.signal;
+      const baseline = async (reset: 'first_run' | 'cursor_expired'): Promise<InboxChanges> => {
+        const profile = await request<{ historyId?: unknown }>('/profile', {
+          signal,
+          eventRead: true,
+        });
+        // The baseline becomes the cursor: it must be a history id.
+        if (!isHistoryId(profile.historyId)) {
+          throw gatewayError(
+            'PROVIDER_UNAVAILABLE',
+            'Gmail returned no historyId',
+            adapterOptions.correlationId,
+            true,
+          );
+        }
+        return { messages: [], cursor: profile.historyId, more: false, reset };
+      };
+      if (cursor === undefined) return baseline('first_run');
+      const position = parseHistoryPosition(cursor);
+      if (position === undefined) return baseline('cursor_expired');
+
+      let page: GmailHistoryList;
+      try {
+        page = parseHistoryPage(
+          await request<unknown>('/history', {
+            parameters: new URLSearchParams({
+              startHistoryId: position.startHistoryId,
+              historyTypes: 'messageAdded',
+              labelId: 'INBOX',
+              maxResults: String(HISTORY_PAGE_SIZE),
+              ...(position.pageToken === undefined ? {} : { pageToken: position.pageToken }),
+            }),
+            historyCursor: true,
+            signal,
+            eventRead: true,
+          }),
+          adapterOptions.correlationId,
+        );
+      } catch (error) {
+        if (error instanceof HistoryCursorExpired) return baseline('cursor_expired');
+        throw error;
+      }
+
+      // One page per call. The checkpoint is the last record fully taken:
+      // records come in ascending id order, and the next read starts after it.
+      const messageIds: string[] = [];
+      const seen = new Set<string>();
+      let checkpoint: string | undefined;
+      let capped = false;
+      for (const record of page.history ?? []) {
+        if (messageIds.length >= MAX_INBOX_CHANGES) {
+          capped = true;
+          break;
+        }
+        for (const added of record.messagesAdded ?? []) {
+          const id = added.message?.id;
+          const labels = added.message?.labelIds ?? [];
+          if (id === undefined || seen.has(id) || labels.includes('DRAFT')) continue;
+          seen.add(id);
+          messageIds.push(id);
+        }
+        checkpoint = record.id ?? checkpoint;
+      }
+      const more = capped || page.nextPageToken !== undefined;
+      // Fully read: jump to the mailbox's current historyId. Partly read: the
+      // last record taken. More pages but nothing to checkpoint: the next
+      // page's token, with the startHistoryId it belongs to.
+      const nextCursor = !more
+        ? (page.historyId ?? checkpoint ?? position.startHistoryId)
+        : checkpoint !== undefined
+          ? checkpoint
+          : page.nextPageToken !== undefined
+            ? encodeHistoryPosition({
+                startHistoryId: position.startHistoryId,
+                pageToken: page.nextPageToken,
+              })
+            : position.startHistoryId;
+
+      const messages: NormalizedEmail[] = [];
+      for (let index = 0; index < messageIds.length; index += METADATA_BATCH_SIZE) {
+        const batch = await Promise.all(
+          messageIds.slice(index, index + METADATA_BATCH_SIZE).map(async (id) => {
+            try {
+              return await getMessage(id, false, { signal });
+            } catch (error) {
+              // Deleted between the history read and now: nothing to announce.
+              if (error instanceof GatewayError && error.code === 'MESSAGE_NOT_FOUND') {
+                return undefined;
+              }
+              throw error;
+            }
+          }),
+        );
+        messages.push(...batch.filter((message) => message !== undefined));
+      }
+      return { messages, cursor: nextCursor, more };
+    },
+
     async getThread(threadId) {
       const thread = await request<GmailThread>(`/threads/${encodeURIComponent(threadId)}`, {
         parameters: new URLSearchParams({ format: 'full' }),
@@ -843,13 +1435,49 @@ export function createGmailAdapter(options: {
       });
     },
 
+    /** The bytes of one file of a message, refused over the download size limit. */
+    async readAttachment(reference, { signal }) {
+      const [sourced] = await resolveFileReferences([reference], signal);
+      if (sourced === undefined)
+        throw attachmentNotFound(
+          reference.messageId,
+          reference.attachmentId,
+          adapterOptions.correlationId,
+        );
+      if (sourced.part.size !== undefined) {
+        assertAttachmentDownloadSize(sourced.part.size, adapterOptions.correlationId);
+      }
+      const file = await downloadFilePart(sourced, signal);
+      assertAttachmentDownloadSize(file.data.length, adapterOptions.correlationId);
+      return file;
+    },
+
     async createDraft(input: ProviderDraftInput) {
-      const raw = encodeRawMime(buildMimeMessage(input));
-      const draft = await request<GmailDraft>('/drafts', {
-        method: 'POST',
-        body: { message: { raw } },
-      });
-      return draftSnapshot(draft, '', { subject: input.subject, to: input.to });
+      const { attachments: references = [], uploadedAttachments = [], ...message } = input;
+      const uploaded = toMimeAttachments(uploadedAttachments);
+      const copyDeadline = AbortSignal.timeout(DRAFT_FILE_COPY_DEADLINE_MS);
+      const copied = await downloadWithinBudget(
+        await resolveFileReferences(references),
+        copyDeadline,
+        mimeAttachmentBytes(uploaded),
+      );
+      const files = [...copied, ...uploaded];
+      const draft = await saveDraft(
+        'POST',
+        '/drafts',
+        Buffer.from(buildMimeMessage({ ...message, attachments: files }), 'utf8'),
+        undefined,
+        copyDeadline,
+      );
+      return withAttachmentSummary(
+        draftSnapshot(draft, '', {
+          subject: input.subject,
+          to: input.to,
+          ...(input.cc === undefined ? {} : { cc: input.cc }),
+        }),
+        files,
+        references.length + uploaded.length,
+      );
     },
 
     async createReplyDraft(input: ProviderReplyDraftInput) {
@@ -860,6 +1488,15 @@ export function createGmailAdapter(options: {
       const quotes =
         input.quoteOriginal !== false &&
         (suppliedBody.textBody !== undefined || suppliedBody.htmlBody !== undefined);
+      const references = input.attachments ?? [];
+      const uploaded = toMimeAttachments(input.uploadedAttachments);
+      const copyDeadline = AbortSignal.timeout(DRAFT_FILE_COPY_DEADLINE_MS);
+      const copied = await downloadWithinBudget(
+        await resolveFileReferences(references),
+        copyDeadline,
+        mimeAttachmentBytes(uploaded),
+      );
+      const files = [...copied, ...uploaded];
       // One request either way: `full` carries the same headers as `metadata`
       // plus the bodies the quote needs.
       const source = await request<GmailMessage>(
@@ -890,7 +1527,7 @@ export function createGmailAdapter(options: {
       const sourceSubject = headers.get('subject') ?? '';
       const subject = /^re:/iu.test(sourceSubject) ? sourceSubject : `Re: ${sourceSubject}`;
       const sourceMessageId = headers.get('message-id');
-      const references = [
+      const threadReferences = [
         ...parseReferences(headers.get('references')),
         ...(sourceMessageId === undefined ? [] : [sourceMessageId]),
       ];
@@ -904,38 +1541,82 @@ export function createGmailAdapter(options: {
         subject,
         ...body,
         ...(sourceMessageId === undefined ? {} : { inReplyTo: sourceMessageId }),
-        ...(references.length === 0 ? {} : { references }),
+        ...(threadReferences.length === 0 ? {} : { references: threadReferences }),
+        attachments: files,
       });
-      const raw = encodeRawMime(mime);
-      const draft = await request<GmailDraft>('/drafts', {
-        method: 'POST',
-        body: {
-          message: {
-            raw,
-            ...(source.threadId === undefined ? {} : { threadId: source.threadId }),
-          },
-        },
-      });
-      return draftSnapshot(draft, '', {
-        subject,
-        to,
-        ...(source.threadId === undefined ? {} : { threadId: source.threadId }),
-      });
+      const draft = await saveDraft(
+        'POST',
+        '/drafts',
+        Buffer.from(mime, 'utf8'),
+        source.threadId,
+        copyDeadline,
+      );
+      return withAttachmentSummary(
+        draftSnapshot(draft, '', {
+          subject,
+          to,
+          ...(source.threadId === undefined ? {} : { threadId: source.threadId }),
+        }),
+        files,
+        references.length + uploaded.length,
+      );
     },
 
     async updateDraft(providerDraftId: string, update: ProviderDraftUpdate) {
       const pathname = `/drafts/${encodeURIComponent(providerDraftId)}`;
       const replacesBody = update.textBody !== undefined || update.htmlBody !== undefined;
-      const current = await request<GmailDraft>(pathname, {
-        parameters: new URLSearchParams({ format: replacesBody ? 'metadata' : 'raw' }),
-        notFoundCode: 'DRAFT_NOT_FOUND',
-      });
+      const added = update.addAttachments ?? [];
+      const uploaded = toMimeAttachments(update.addUploadedAttachments);
+      const addingAny = added.length > 0 || uploaded.length > 0;
+      // The draft's own file parts are needed whenever the call touches files:
+      // a new body must carry them again, and new files count against the
+      // limit together with them. A header-only edit keeps the raw MIME.
+      const full =
+        replacesBody || addingAny
+          ? await request<GmailDraft>(pathname, {
+              parameters: new URLSearchParams({ format: 'full' }),
+              notFoundCode: 'DRAFT_NOT_FOUND',
+            })
+          : undefined;
+      const current =
+        replacesBody && full !== undefined
+          ? full
+          : await request<GmailDraft>(pathname, {
+              parameters: new URLSearchParams({ format: 'raw' }),
+              notFoundCode: 'DRAFT_NOT_FOUND',
+            });
+      const draftMessageId = full?.message?.id;
+      const draftParts: SourcedFilePart[] =
+        full === undefined || draftMessageId === undefined
+          ? []
+          : listFileParts(full.message?.payload).map((part) => ({
+              messageId: draftMessageId,
+              part,
+            }));
+      // A new body drops embedded images (they belong to the old HTML); a
+      // header-only edit keeps the whole MIME, embedded parts included.
+      const carried = draftParts.filter(({ part }) => !part.inline);
+      const newParts = await resolveFileReferences(added);
+      // A new body is built from scratch, so the files the draft carries are
+      // downloaded and written again; a header-only edit keeps them in place
+      // and only counts their size.
+      const copyDeadline = AbortSignal.timeout(DRAFT_FILE_COPY_DEADLINE_MS);
+      const uploadedBytes = mimeAttachmentBytes(uploaded);
+      const copied = replacesBody
+        ? await downloadWithinBudget([...carried, ...newParts], copyDeadline, uploadedBytes)
+        : await downloadWithinBudget(
+            newParts,
+            copyDeadline,
+            reportedBytes(draftParts) + uploadedBytes,
+          );
+      const files = [...copied, ...uploaded];
       const currentRaw = current.message?.raw;
       const headers = replacesBody
         ? headersByName(current.message?.payload)
-        : rawHeadersByName(currentRaw === undefined ? '' : decodeRawMime(currentRaw));
+        : rawMimeHeaders(currentRaw === undefined ? '' : decodeRawMime(currentRaw));
       const currentTo = parseAddressHeader(headers.get('to')).map((address) => address.address);
-      const cc = parseAddressHeader(headers.get('cc')).map((address) => address.address);
+      const cc =
+        update.cc ?? parseAddressHeader(headers.get('cc')).map((address) => address.address);
       const to = update.to ?? currentTo;
       const subject = update.subject ?? headers.get('subject') ?? '';
       const currentFrom = headers.get('from');
@@ -969,65 +1650,82 @@ export function createGmailAdapter(options: {
         replacesBody && update.quoteOriginalMessageId !== undefined
           ? quoteGmailOriginal(
               suppliedBody,
-              await request<GmailMessage>(
-                `/messages/${encodeURIComponent(update.quoteOriginalMessageId)}`,
-                {
-                  parameters: new URLSearchParams({ format: 'full' }),
-                  notFoundCode: 'MESSAGE_NOT_FOUND',
-                },
-              ),
+              await getFullMessage(update.quoteOriginalMessageId),
               update.quoteTimeZone,
             )
           : suppliedBody;
       const mime = replacesBody
-        ? buildMimeMessage({
-            to,
-            ...(cc.length === 0 ? {} : { cc }),
-            ...from,
-            subject,
-            ...body,
-            ...(headers.get('reply-to') === undefined
-              ? {}
-              : { replyTo: headers.get('reply-to') ?? '' }),
-            ...(headers.get('in-reply-to') === undefined
-              ? {}
-              : { inReplyTo: headers.get('in-reply-to') ?? '' }),
-            ...(references.length === 0 ? {} : { references }),
-          })
-        : replaceRawMimeHeaders(
-            decodeRawMime(currentRaw ?? ''),
-            new Map([
-              ...(update.to === undefined ? [] : [['to', `To: ${to.join(', ')}`] as const]),
-              ...(update.from === undefined
-                ? []
-                : [
-                    [
-                      'from',
-                      `From: ${mimeFromHeader(update.from, update.fromDisplayName)}`,
-                    ] as const,
-                  ]),
-              ...(update.subject === undefined
-                ? []
-                : [['subject', `Subject: ${mimeSubject(subject)}`] as const]),
-            ]),
+        ? Buffer.from(
+            buildMimeMessage({
+              to,
+              ...(cc.length === 0 ? {} : { cc }),
+              ...from,
+              subject,
+              ...body,
+              ...(headers.get('reply-to') === undefined
+                ? {}
+                : { replyTo: headers.get('reply-to') ?? '' }),
+              ...(headers.get('in-reply-to') === undefined
+                ? {}
+                : { inReplyTo: headers.get('in-reply-to') ?? '' }),
+              ...(references.length === 0 ? {} : { references }),
+              attachments: files,
+            }),
+            'utf8',
+          )
+        : Buffer.from(
+            appendAttachmentsToRawMime(
+              replaceRawMimeHeaders(
+                decodeRawMime(currentRaw ?? ''),
+                new Map([
+                  ...(update.to === undefined
+                    ? []
+                    : [['to', utf8Octets(addressHeader('To', to))] as const]),
+                  ...(update.cc === undefined
+                    ? []
+                    : [
+                        [
+                          'cc',
+                          update.cc.length === 0
+                            ? null
+                            : utf8Octets(addressHeader('Cc', update.cc)),
+                        ] as const,
+                      ]),
+                  ...(update.from === undefined
+                    ? []
+                    : [
+                        [
+                          'from',
+                          utf8Octets(
+                            `From: ${mimeFromHeader(update.from, update.fromDisplayName)}`,
+                          ),
+                        ] as const,
+                      ]),
+                  ...(update.subject === undefined
+                    ? []
+                    : [['subject', `Subject: ${mimeSubject(subject)}`] as const]),
+                ]),
+              ),
+              files,
+            ),
+            'latin1',
           );
-      const raw = encodeRawMime(mime);
       const threadId = current.message?.threadId;
-      const draft = await request<GmailDraft>(pathname, {
-        method: 'PUT',
-        body: {
-          message: {
-            raw,
-            ...(threadId === undefined ? {} : { threadId }),
-          },
-        },
-        notFoundCode: 'DRAFT_NOT_FOUND',
-      });
-      return draftSnapshot(draft, providerDraftId, {
+      const draft = await saveDraft('PUT', pathname, mime, threadId, copyDeadline);
+      const snapshot = draftSnapshot(draft, providerDraftId, {
         subject,
         to,
+        cc,
         ...(threadId === undefined ? {} : { threadId }),
       });
+      if (!addingAny) return snapshot;
+      return {
+        ...snapshot,
+        attachments: [
+          ...(replacesBody ? [] : carried.map(({ part }) => fileSummary(part))),
+          ...files.map(downloadedSummary),
+        ],
+      };
     },
 
     async getDraft(providerDraftId: string) {

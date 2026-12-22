@@ -27,7 +27,7 @@ describe('translateGraphQuery', () => {
     ).toEqual({
       mode: 'search',
       search:
-        'customer success from:alice@example.com to:team@example.com subject:"Quarterly \\"Review\\"" hasattachments:false isread:false received>=2026-08-01 received<2026-08-04',
+        '"customer success from:alice@example.com to:team@example.com subject:\\"Quarterly \\\\\\"Review\\\\\\"\\" hasattachments:false isread:false received>=2026-08-01 received<2026-08-04"',
     });
   });
 
@@ -35,7 +35,6 @@ describe('translateGraphQuery', () => {
     expect(
       translateGraphQuery({
         from: "o'hara@example.com",
-        to: "sales'o@example.com",
         subject: "Director's update",
         unreadOnly: true,
         hasAttachment: true,
@@ -45,8 +44,29 @@ describe('translateGraphQuery', () => {
     ).toEqual({
       mode: 'filter',
       filter:
-        "from/emailAddress/address eq 'o''hara@example.com' and toRecipients/any(recipient:recipient/emailAddress/address eq 'sales''o@example.com') and contains(subject, 'Director''s update') and isRead eq false and hasAttachments eq true and receivedDateTime ge 2026-01-02T00:00:00Z and receivedDateTime lt 2026-12-31T00:00:00Z",
+        "receivedDateTime ge 2026-01-02T00:00:00Z and receivedDateTime lt 2026-12-31T00:00:00Z and from/emailAddress/address eq 'o''hara@example.com' and contains(subject, 'Director''s update') and isRead eq false and hasAttachments eq true",
       orderby: 'receivedDateTime desc',
+    });
+  });
+
+  it('leads every filter with receivedDateTime, as Graph requires with $orderby', () => {
+    expect(translateGraphQuery({ from: 'postmaster@example.com' })).toEqual({
+      mode: 'filter',
+      filter:
+        "receivedDateTime ge 1900-01-01T00:00:00Z and from/emailAddress/address eq 'postmaster@example.com'",
+      orderby: 'receivedDateTime desc',
+    });
+    expect(translateGraphQuery({ subject: 'Undeliverable', before: '2026-11-28' })).toEqual({
+      mode: 'filter',
+      filter: "receivedDateTime lt 2026-11-28T00:00:00Z and contains(subject, 'Undeliverable')",
+      orderby: 'receivedDateTime desc',
+    });
+  });
+
+  it('sends recipient queries through KQL search, which Graph supports', () => {
+    expect(translateGraphQuery({ to: 'team@example.com', after: '2026-02-03' })).toEqual({
+      mode: 'search',
+      search: '"to:team@example.com received>=2026-02-03"',
     });
   });
 
@@ -55,7 +75,7 @@ describe('translateGraphQuery', () => {
       translateGraphQuery({ text: 'renewal', after: '2026-02-03', before: '2026-02-05' }),
     ).toEqual({
       mode: 'search',
-      search: 'renewal received>=2026-02-03 received<2026-02-05',
+      search: '"renewal received>=2026-02-03 received<2026-02-05"',
     });
     expect(translateGraphQuery({ after: '2026-02-03', before: '2026-02-05' })).toEqual({
       mode: 'filter',

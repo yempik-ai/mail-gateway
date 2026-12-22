@@ -194,6 +194,7 @@ describe('Gmail draft creation', () => {
       providerWebUrl: 'https://mail.google.com/mail/u/0/#drafts/draft-message-1',
       subject: 'Hello Alice',
       to: ['alice@example.com'],
+      cc: ['copy@example.com'],
     });
   });
 
@@ -412,11 +413,11 @@ describe('Gmail draft delivery', () => {
 });
 
 describe('Gmail draft lifecycle', () => {
-  it('fetches metadata, preserves draft headers and thread, then fully replaces the raw message', async () => {
+  it('reads the full draft, preserves its headers and thread, then fully replaces the raw message', async () => {
     const { fetchImpl, calls } = createFakeFetch((url, init) => {
       expect(url.pathname).toBe('/gmail/v1/users/me/drafts/draft-update');
       if (init.method === 'GET') {
-        expect(url.search).toBe('?format=metadata');
+        expect(url.search).toBe('?format=full');
         return jsonResponse(200, {
           id: 'draft-update',
           message: metadataMessage({
@@ -454,7 +455,67 @@ describe('Gmail draft lifecycle', () => {
     expect(body.message.threadId).toBe('thread-update');
     expect(snapshot.providerMessageId).toBe('new-message');
     expect(snapshot.subject).toBe('Updated subject');
+    expect(snapshot.cc).toEqual(['copy@example.com']);
   });
+
+  it('writes a replacing cc into a rebuilt body update', async () => {
+    const { fetchImpl, calls } = createFakeFetch((_url, init) =>
+      init.method === 'GET'
+        ? jsonResponse(200, {
+            id: 'draft-cc',
+            message: metadataMessage({ id: 'old', cc: 'Copy <copy@example.com>' }),
+          })
+        : jsonResponse(200, { id: 'draft-cc', message: { id: 'new' } }),
+    );
+
+    const snapshot = await createAdapter(fetchImpl).updateDraft('draft-cc', {
+      cc: ['anna@example.com', 'bo@example.com'],
+      textBody: 'Replacement',
+    });
+
+    const mime = decodedRaw(calls[1]?.init ?? {});
+    expect(mime).toContain('Cc: anna@example.com, bo@example.com\r\n');
+    expect(mime).not.toContain('copy@example.com');
+    expect(snapshot.cc).toEqual(['anna@example.com', 'bo@example.com']);
+  });
+
+  it.each([
+    [['anna@example.com'], 'Cc: anna@example.com\r\n', ['anna@example.com']],
+    [[], undefined, undefined],
+  ])(
+    'replaces or removes the Cc header of a header-only update (%j) and keeps the body',
+    async (cc, expectedHeader, expectedSnapshotCc) => {
+      const original = [
+        'To: alice@example.com',
+        'Cc: copy@example.com,',
+        ' second@example.com',
+        'Subject: Old subject',
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=UTF-8',
+        '',
+        'Original body',
+      ].join('\r\n');
+      const { fetchImpl, calls } = createFakeFetch((_url, init) =>
+        init.method === 'GET'
+          ? jsonResponse(200, {
+              id: 'draft-raw',
+              message: { id: 'old', raw: Buffer.from(original, 'utf8').toString('base64url') },
+            })
+          : jsonResponse(200, { id: 'draft-raw', message: { id: 'new' } }),
+      );
+
+      const snapshot = await createAdapter(fetchImpl).updateDraft('draft-raw', { cc });
+
+      const updated = decodedRaw(calls[1]?.init ?? {});
+      expect(updated).not.toContain('copy@example.com');
+      expect(updated).not.toContain('second@example.com');
+      if (expectedHeader === undefined) expect(updated).not.toMatch(/^Cc:/imu);
+      else expect(updated).toContain(expectedHeader);
+      expect(updated).toContain('To: alice@example.com\r\n');
+      expect(updated).toContain('\r\n\r\nOriginal body');
+      expect(snapshot.cc).toEqual(expectedSnapshotCc);
+    },
+  );
 
   it('re-quotes the original below a replaced body when quoteOriginalMessageId is set', async () => {
     const { fetchImpl, calls } = createFakeFetch((url, init) => {

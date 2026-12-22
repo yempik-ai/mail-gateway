@@ -2,6 +2,7 @@
 // a timestamp counts against, and the shapes rows take in tool results.
 
 import type { ProviderDraftSnapshot } from '@yempik/core';
+import { MAX_CC_RECIPIENTS } from './constants.js';
 import type {
   DraftRecord,
   DraftResult,
@@ -10,7 +11,14 @@ import type {
   MessageReferenceRow,
 } from './types.js';
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// An address is written into provider address headers as it is. So besides
+// whitespace it must hold no control character and no RFC 5322 delimiter: a
+// comma or a quote would split or swallow the addresses next to it.
+const ADDRESS_PART = String.raw`[^\s@,;:"<>()\[\]\\\p{Cc}]+`;
+const EMAIL_PATTERN = new RegExp(
+  String.raw`^${ADDRESS_PART}@${ADDRESS_PART}\.${ADDRESS_PART}$`,
+  'u',
+);
 
 export function normalizeRecipient(value: string): string {
   return value.trim().toLowerCase();
@@ -18,6 +26,36 @@ export function normalizeRecipient(value: string): string {
 
 export function isValidRecipient(value: string): boolean {
   return EMAIL_PATTERN.test(value.trim());
+}
+
+/**
+ * Validates a draft's cc list once, at the boundary: every address must pass
+ * the same check as `to`. Addresses are trimmed, repeats are dropped
+ * case-insensitively, and an address of the draft's `to` is dropped too.
+ * Returns the cleaned list, or a message that names the refused input.
+ */
+export function parseCcRecipients(
+  cc: readonly string[],
+  to: readonly string[],
+): { cc: string[] } | { problem: string } {
+  const seen = new Set(to.map(normalizeRecipient));
+  const kept: string[] = [];
+  for (const entry of cc) {
+    const address = entry.trim();
+    if (!isValidRecipient(address)) {
+      return { problem: `cc address "${address}" is not a valid email address` };
+    }
+    const key = normalizeRecipient(address);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push(address);
+  }
+  if (kept.length > MAX_CC_RECIPIENTS) {
+    return {
+      problem: `A draft can have at most ${MAX_CC_RECIPIENTS} cc addresses, received ${kept.length}`,
+    };
+  }
+  return { cc: kept };
 }
 
 export function usageDateOf(at: Date): string {

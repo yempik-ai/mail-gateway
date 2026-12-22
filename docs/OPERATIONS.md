@@ -27,6 +27,7 @@ origin. Set `PUBLIC_BASE_URL` to exactly the origin you type in the browser (see
 - [Signatures](#signatures)
 - [Raise or lower send limits](#raise-or-lower-send-limits)
 - [Enable autonomous sending](#enable-autonomous-sending)
+- [MCP Events (email.received)](#mcp-events-emailreceived)
 - [Check a draft or a send](#check-a-draft-or-a-send)
 - [Reconcile SEND_STATUS_UNKNOWN](#reconcile-send_status_unknown)
 - [Delete a stuck draft](#delete-a-stuck-draft)
@@ -49,8 +50,11 @@ The reference deployment is a Vercel project backed by a Neon PostgreSQL databas
 
 1. Create a Neon project. Create one branch for production and one for development.
 2. Import the repository into Vercel. `vercel.json` already sets the install and build commands,
-   sends every path to `api/index.ts` and ships the `migrations` directory with the function
-   (`maxDuration` is 60 seconds).
+   sends every path to `api/index.ts`, ships the `migrations` directory with the function
+   (`maxDuration` is 60 seconds) and schedules the [MCP Events](#mcp-events-emailreceived) cron
+   every 30 minutes. Vercel accepts a cron that runs more often than once a day only on the Pro
+   plan: on the Hobby plan the deployment is rejected, even with `MAIL_EVENTS=false`. On Hobby,
+   delete the `crons` entry from `vercel.json` (and keep `MAIL_EVENTS` off) before you deploy.
 3. Add the environment variables below, separately for Production, Preview and Development. In
    production, use the **pooled** Neon connection string for `DATABASE_URL`. The function opens one
    connection per warm worker. Mark secrets as **Sensitive**.
@@ -108,17 +112,18 @@ A `503` from `/health/ready` means the database is unreachable or the schema is 
 
 ### Core
 
-| Variable             | Required | Default                 | Purpose                                                                                          |
-| -------------------- | -------- | ----------------------- | ------------------------------------------------------------------------------------------------ |
-| `DATABASE_URL`       | yes      | none                    | PostgreSQL connection string. Use TLS. Pooled in production, direct for migrations and seed.     |
-| `PUBLIC_BASE_URL`    | no       | `http://localhost:3000` | Public base URL. Builds OAuth redirect URIs. Must be the origin the operator uses.               |
-| `NODE_ENV`           | no       | `development`           | On Vercel it is derived from `VERCEL_ENV`.                                                       |
-| `HOST`, `PORT`       | no       | `0.0.0.0`, `3000`       | Listen address for the standalone server.                                                        |
-| `LOG_LEVEL`          | no       | `info`                  | `fatal`, `error`, `warn`, `info`, `debug`, `trace` or `silent`.                                  |
-| `TRUST_PROXY`        | no       | `false`                 | Self-hosting behind a proxy: `true`, a hop count, or proxy IPs and CIDRs. Ignored on Vercel.     |
-| `SENTRY_DSN`         | no       | unset                   | Optional Sentry DSN for unhandled errors. See [Logs and error reports](#logs-and-error-reports). |
-| `GATEWAY_TIME_ZONE`  | no       | `UTC`                   | IANA zone of the `On <date> <sender> wrote:` line in reply quotes. Validated at start.           |
-| `GLOBAL_KILL_SWITCH` | no       | `false`                 | `true` blocks all MCP traffic with HTTP 503.                                                     |
+| Variable             | Required           | Default                 | Purpose                                                                                                             |
+| -------------------- | ------------------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`       | yes                | none                    | PostgreSQL connection string. Use TLS. Pooled in production, direct for migrations and seed.                        |
+| `PUBLIC_BASE_URL`    | no                 | `http://localhost:3000` | Public base URL. Builds OAuth redirect URIs. Must be the origin the operator uses.                                  |
+| `NODE_ENV`           | no                 | `development`           | On Vercel it is derived from `VERCEL_ENV`.                                                                          |
+| `HOST`, `PORT`       | no                 | `0.0.0.0`, `3000`       | Listen address for the standalone server.                                                                           |
+| `LOG_LEVEL`          | no                 | `info`                  | `fatal`, `error`, `warn`, `info`, `debug`, `trace` or `silent`.                                                     |
+| `TRUST_PROXY`        | no                 | `false`                 | Self-hosting behind a proxy: `true`, a hop count, or proxy IPs and CIDRs. Ignored on Vercel.                        |
+| `SENTRY_DSN`         | no                 | unset                   | Optional Sentry DSN for unhandled errors. See [Logs and error reports](#logs-and-error-reports).                    |
+| `GATEWAY_TIME_ZONE`  | no                 | `UTC`                   | IANA zone of the `On <date> <sender> wrote:` line in reply quotes. Validated at start.                              |
+| `GLOBAL_KILL_SWITCH` | no                 | `false`                 | `true` blocks all MCP traffic with HTTP 503.                                                                        |
+| `CRON_SECRET`        | with `MAIL_EVENTS` | unset                   | Bearer secret of `/internal/cron/mail-events`. At least 16 characters. See [MCP Events](#mcp-events-emailreceived). |
 
 ### MCP clients
 
@@ -153,15 +158,51 @@ A provider's OAuth routes register only when all of its variables, plus `OAUTH_S
 | `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`                 | Zoho      | API console client. See [ZOHO_MAIL_SETUP.md](ZOHO_MAIL_SETUP.md).           |
 | `ZOHO_REGION`                                          | Zoho      | `eu` (default) or `com`. Must match the account's datacenter.               |
 
+### Local attachment staging storage (optional)
+
+Set all four required variables together to enable `prepare_attachment_upload` and local draft
+attachments ([ADR 0006](ADR/0006-local-draft-attachment-uploads.md)). Leave them empty to run with
+mailbox-reference attachments only. Partial configuration fails at boot.
+
+The same bucket stages the files of `prepare_attachment_download`
+([ADR 0007](ADR/0007-attachment-downloads.md)). That tool is off by default: set
+`DOWNLOAD_ATTACHMENTS=true` to let clients save mailbox files through signed URLs that are valid
+for 10 minutes. With the flag on and no storage, the gateway fails at boot. Apply migration `0011`
+before the deploy.
+
+| Variable                               | Required     | Default | Purpose                                                                                          |
+| -------------------------------------- | ------------ | ------- | ------------------------------------------------------------------------------------------------ |
+| `ATTACHMENT_STORAGE_ENDPOINT`          | with storage | unset   | HTTPS S3-compatible endpoint, e.g. `https://<account-id>.r2.cloudflarestorage.com`.              |
+| `ATTACHMENT_STORAGE_BUCKET`            | with storage | unset   | Private bucket dedicated to temporary draft uploads and staged downloads.                        |
+| `ATTACHMENT_STORAGE_REGION`            | no           | `auto`  | S3 signing region (`auto` for Cloudflare R2, AWS region for S3, project region for Supabase S3). |
+| `ATTACHMENT_STORAGE_ACCESS_KEY_ID`     | with storage | unset   | Access key ID scoped to the staging bucket.                                                      |
+| `ATTACHMENT_STORAGE_SECRET_ACCESS_KEY` | with storage | unset   | Secret access key (mark as **Sensitive**).                                                       |
+
+**Recommended setup (Cloudflare R2, free tier):**
+
+1. Create a private R2 bucket (for example `yempik-mail-attachments`). Keep public access disabled.
+2. Add a bucket **Object lifecycle rule** to delete objects after **1 day** as a safety net on top
+   of the gateway's 30-minute TTL cleanup.
+3. Under **R2 → Manage R2 API Tokens**, create an **Object Read & Write** token restricted to that
+   single bucket, and copy the Account S3 endpoint (`https://<account-id>.r2.cloudflarestorage.com`),
+   Access Key ID and Secret Access Key into your Vercel / deployment environment variables.
+
+The same variables also work with AWS S3, Supabase Storage S3 (`https://<project-ref>.storage.supabase.co/storage/v1/s3`),
+Tigris and local MinIO (`http://localhost:9000` outside production).
+
 ### Feature flags
 
-All flags are booleans. The defaults are below. Keep the last four `false`.
+All flags are booleans. The defaults are below. `MAIL_EVENTS` turns on
+[MCP Events](#mcp-events-emailreceived). `DOWNLOAD_ATTACHMENTS` turns on
+`prepare_attachment_download` and needs the attachment storage above. Keep the last three `false`.
 
 | Flag                                                                                            | Default |
 | ----------------------------------------------------------------------------------------------- | ------- |
 | `READ_EMAILS`, `SEARCH_EMAILS`, `READ_THREADS`                                                  | `true`  |
 | `CREATE_DRAFTS`, `CREATE_REPLY_DRAFTS`, `UPDATE_DRAFTS`, `DELETE_GATEWAY_DRAFTS`, `SEND_EMAILS` | `true`  |
-| `DELETE_RECEIVED_MESSAGES`, `MOVE_MESSAGES`, `MODIFY_RECEIVED_MESSAGES`, `DOWNLOAD_ATTACHMENTS` | `false` |
+| `DRAFT_ATTACHMENTS`                                                                             | `true`  |
+| `MAIL_EVENTS`, `DOWNLOAD_ATTACHMENTS`                                                           | `false` |
+| `DELETE_RECEIVED_MESSAGES`, `MOVE_MESSAGES`, `MODIFY_RECEIVED_MESSAGES`                         | `false` |
 
 ### Seed variables
 
@@ -322,6 +363,13 @@ and adds it when it renders a draft. Manage signatures in the **Signatures** sec
 Each change writes an audit event (`signature_update`, `signature_sync_gmail`,
 `signature_apply_all`) with identifiers only. Signature content never appears in audit or logs.
 
+HTML signatures are sanitized with the extended email-safe profile when rendered: table layouts
+(`border-collapse`), vertical alignment keywords, `font-weight`, link styles (`color`,
+`text-decoration: none|underline`, `font-weight`), logo image styles (`border-radius`,
+`display: block|inline-block`, `border: 0|none`) and validated `tel:` links (digits, spaces,
+hyphens and optional leading `+`) are preserved, while scripts, remote CSS URLs and disallowed
+styles or schemes are stripped.
+
 ## Raise or lower send limits
 
 Limits are non-negative integers. Drafts are limited per mailbox. Sends are limited twice: by the
@@ -396,9 +444,103 @@ Before each ramp-up, check `canSend` and `missingScopes` in `list_mailboxes`. Th
 frozen at consent, so a connected mailbox that reads normally can still have `canSend: false`. The
 only fix is to reconnect the mailbox from its provider's `/oauth/<provider>/start` route.
 
+If an AI client answers that the gateway cannot send while `list_mailboxes` shows `canSend: true`,
+the client is using a tool list saved before `send_draft` existed. Refresh the connector in the
+client, or remove it and add it again. The audit log confirms the cause: that client's
+`mcp_client_id` has no `send_draft` events.
+
 Do not run the first test on a real campaign. To switch off delivery only, set `SEND_EMAILS=false`
 and create a new deployment. Reading and drafting stay available. To block all MCP traffic, use the
 [kill switch](#kill-switch).
+
+## MCP Events (email.received)
+
+With `MAIL_EVENTS=true`, an AI client (for example a ChatGPT Work chat or dot) can subscribe to the
+`email.received` event and be woken when mail arrives. The design is in
+[ADR 0004](ADR/0004-mcp-events-email-received.md); the protocol surface is in
+[MCP_TOOLS.md](MCP_TOOLS.md#events).
+
+How it runs:
+
+- Vercel Cron calls `GET /internal/cron/mail-events` every 30 minutes (`vercel.json`), with
+  `Authorization: Bearer <CRON_SECRET>`. A wrong or missing secret answers `401`. With the flag off
+  the route answers `404`. The kill switch answers `503`.
+- One tick deletes ledger rows older than 7 days, reads each enabled, connected mailbox's Inbox
+  changes since its stored cursor, then pushes pending events to every live subscription.
+- Reading takes at most the first 25 seconds of a tick: provider calls are cut off there, and the
+  rest of the tick belongs to delivery, which starts no new POST after 50 seconds. Mailboxes are
+  read one page at a time, at most 5 pages each per tick, least recently polled first, and every
+  page is committed as it is read. Whatever does not fit waits for the next tick: a missed or
+  shortened tick loses nothing, because cursors and subscription positions resume where they
+  stopped.
+- The first tick of a mailbox stores a cursor and announces nothing. If a provider no longer knows
+  a cursor (Gmail 404, Graph sync state lost), the cursor is reset to now, a warning is logged and
+  an audit row with `operation='mail_events_ingest'` and `result='cursor_reset'` is written. Mail
+  that arrived in between is not announced.
+- Vercel Cron more often than once a day needs the Pro plan (see
+  [Deploy on Vercel and Neon](#deploy-on-vercel-and-neon) for Hobby). The interval is the
+  `schedule` line in `vercel.json`. Self-hosted deployments call the route from their own scheduler
+  with the same header.
+
+Turn it on:
+
+1. Apply migration `0009` with `pnpm db:migrate`.
+2. Set `CRON_SECRET` (for example `openssl rand -hex 32`) and `MAIL_EVENTS=true` in the Vercel
+   project, then deploy. The gateway refuses to start with the flag on and no secret.
+3. Call the route once by hand and check the JSON summary:
+
+   ```sh
+   curl -s -H "Authorization: Bearer $CRON_SECRET" https://mail.example.com/internal/cron/mail-events
+   ```
+
+   The first call reports `baselines` for every mailbox and `newEvents: 0`.
+
+4. Subscribe one client to one mailbox, send a test email to it, and wait for the next tick.
+
+Watch it in the audit log. Subjects, senders, callback URLs and secrets are never written there:
+
+```sql
+SELECT occurred_at, operation, result, mailbox_id, resource_id, error_code, metadata
+FROM audit_events
+WHERE operation IN ('mail_events_tick', 'mail_events_ingest', 'event_subscribe',
+                    'event_unsubscribe', 'mail_event_delivery')
+ORDER BY occurred_at DESC
+LIMIT 50;
+```
+
+Delivery results in `mail_event_delivery`: `failed` (the event stays pending and the subscription
+backs off, from 1 minute up to 6 hours), `abandoned` (8 failed ticks on one event, which is then
+skipped), `skipped` (the receiver answered `413`, or the body was over 256 KiB), `gone` (the
+receiver answered `410`) and `quarantined` (the stored webhook secret cannot be decrypted, usually
+because its key was removed from `TOKEN_ENCRYPTION_KEYS`). After `gone` or `quarantined` nothing is
+delivered to that subscription until the client subscribes again. For every POST, once the
+connection is up and right before the body is written, the gateway checks again (on the database
+clock) that the delivery's claim is still current, that the subscription is active and unexpired,
+that its MCP client is enabled and not revoked, that the kill switch is off and that the event's
+mailbox is enabled and connected: mail of a mailbox disabled or revoked after it was detected is
+never announced.
+
+Waits on the cron path are bounded, and only there: the cron's ledger and audit writes use their
+own one-connection pool, which gives up after 5 seconds waiting for the connection; the ledger
+commit, and the mailbox claim and release, give up after 5 seconds waiting for a lock (SQLSTATE
+`55P03`) and 15 seconds on one statement; token refreshes and their store calls end at the 25-second ingest deadline. The token
+bookkeeping update (last refresh time) is bounded the same way on that path only. Request traffic keeps
+its pool and timeouts as before. A page that does not make it is read again on the next tick.
+
+A message whose provider id cannot be stored exactly as received (empty, over 1024 characters, or
+containing NUL or broken UTF-16) is not announced: `mail_events_ingest` records it with
+`result='skipped'`, `error_code='INVALID_MESSAGE_ID'` and the count in `metadata.rejected`. Ids are
+never rewritten, because a rewritten id names another message or none.
+
+A failed ledger write is recorded as `mail_events_ingest` with `error_code='DATABASE_ERROR'`, and
+its metadata carries the SQLSTATE and constraint name only.
+
+To stop all deliveries at once, set `MAIL_EVENTS=false` and deploy, or use the
+[kill switch](#kill-switch). To remove one client's subscriptions:
+
+```sql
+DELETE FROM mcp_event_subscriptions WHERE mcp_client_id = '<client id>';
+```
 
 ## Check a draft or a send
 

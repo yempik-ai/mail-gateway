@@ -142,6 +142,21 @@ describe('error and not-found handling', () => {
     expect(response.json()).toMatchObject({ code: 'NOT_FOUND' });
   });
 
+  it('refuses the standalone MCP SSE stream with 405, before authentication', async () => {
+    // A held-open GET stream bills a whole function for maxDuration and carries
+    // nothing here: the server is stateless and MCP Events go out as webhooks.
+    const { app } = await buildGatewayHarness();
+    const response = await app.inject({
+      method: 'GET',
+      url: '/mcp',
+      headers: { accept: 'text/event-stream' },
+    });
+    expect(response.statusCode).toBe(405);
+    expect(response.headers.allow).toBe('POST, DELETE');
+    expect(response.headers['content-type']).toContain('application/json');
+    expect(response.json()).toMatchObject({ jsonrpc: '2.0', error: { code: -32000 }, id: null });
+  });
+
   it('boots without the deprecated disableRequestLogging option (FSTDEP023)', async () => {
     const warnings: string[] = [];
     const onWarning = (warning: Error & { code?: string }) => warnings.push(warning.code ?? '');

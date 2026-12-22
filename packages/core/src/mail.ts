@@ -23,6 +23,14 @@ export interface NormalizedSearchQuery {
   cursor?: string;
 }
 
+/**
+ * The form of a message id, where the provider has more than one. Only
+ * Microsoft 365 does: `immutable` ids (the ones `email.received` events
+ * carry) survive folder moves, regular ids (every other tool) do not. Gmail
+ * and Zoho ignore it. With `immutable`, a read also returns immutable ids.
+ */
+export type MessageIdType = 'immutable';
+
 export interface PaginatedResult<T> {
   items: T[];
   nextCursor?: string;
@@ -57,15 +65,123 @@ export interface MailProviderAdapter {
   readonly provider: MailboxProvider;
   verifyConnection(): Promise<ConnectionHealth>;
   searchEmails(query: NormalizedSearchQuery): Promise<PaginatedResult<NormalizedEmail>>;
-  getEmail(messageId: string, options?: { includeBody?: boolean }): Promise<NormalizedEmail>;
-  getThread(threadId: string): Promise<NormalizedThread>;
+  getEmail(
+    messageId: string,
+    options?: { includeBody?: boolean; idType?: MessageIdType },
+  ): Promise<NormalizedEmail>;
+  getThread(threadId: string, options?: { idType?: MessageIdType }): Promise<NormalizedThread>;
   /** Send-as identities with their provider-side signature, when the provider exposes them (Gmail). */
   listSendingIdentities?(): Promise<ProviderSendingIdentity[]>;
+  /**
+   * One bounded page of the messages that arrived in the Inbox since
+   * `cursor`, for the `email.received` event. `undefined` means the mailbox
+   * was never read: the adapter starts a baseline, so a first run never
+   * backfills. Every provider request honours `options.signal`.
+   */
+  listInboxChanges?(
+    cursor: string | undefined,
+    options?: InboxChangeOptions,
+  ): Promise<InboxChanges>;
+  /**
+   * The bytes of one file of a message in this mailbox, for
+   * `prepare_attachment_download`. The ids are the ones `getEmail` lists. A
+   * file over the size limit is refused (ATTACHMENT_TOO_LARGE) on the size the
+   * provider reports before the download, and on the real byte count after
+   * it. Every provider request honours `options.signal`.
+   */
+  readAttachment?(
+    reference: DraftAttachmentReference,
+    options: { signal: AbortSignal },
+  ): Promise<AttachmentContent>;
 }
 
-/** Resolves a live provider access token for a mailbox (refresh handled inside). */
+export interface InboxChangeOptions {
+  /** The caller's absolute deadline; aborting it fails the read with PROVIDER_TIMEOUT. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Result of one inbox change read. The cursor is opaque, provider-specific,
+ * stored as is after every page, and only valid for the adapter that issued
+ * it: a read that stops anywhere resumes from the last stored cursor.
+ *
+ * Messages may repeat across reads (the event ledger deduplicates them) and
+ * are not filtered by sender: the caller skips the mailbox's own identities.
+ */
+export interface InboxChanges {
+  messages: NormalizedEmail[];
+  cursor: string;
+  /** More changes are ready now: read again with `cursor`. */
+  more: boolean;
+  /**
+   * The read started over from "now": `first_run` when no cursor was given,
+   * `cursor_expired` when the provider no longer knows it (Gmail 404, Graph
+   * sync state lost, an unreadable stored value). Mail older than the new
+   * baseline is never announced.
+   */
+  reset?: 'first_run' | 'cursor_expired';
+}
+
+/**
+ * Resolves a live provider access token for a mailbox (refresh handled
+ * inside). A refresh honours `options.signal`, the deadline of the request
+ * that needed the token.
+ */
 export interface AccessTokenProvider {
-  getAccessToken(mailboxId: string, correlationId: string): Promise<{ accessToken: string }>;
+  getAccessToken(
+    mailboxId: string,
+    correlationId: string,
+    options?: { signal?: AbortSignal | undefined },
+  ): Promise<{ accessToken: string }>;
+}
+
+// ---- Attachments ----
+// A draft attaches either files that already sit in the same mailbox (copied
+// provider to provider) or local files staged in temporary S3-compatible
+// storage via `prepare_attachment_upload`. With DOWNLOAD_ATTACHMENTS on, a
+// mailbox file reaches the client through the same storage
+// (`prepare_attachment_download`). File bytes never pass through MCP
+// arguments or tool responses.
+
+/** A file of a message in a mailbox: ids from `get_email`. */
+export interface DraftAttachmentReference {
+  messageId: string;
+  attachmentId: string;
+}
+
+/** A mailbox file with its bytes, as an adapter read it for a download. */
+export interface AttachmentContent {
+  filename: string;
+  mimeType: string;
+  data: Uint8Array;
+}
+
+/** A local file staged for this mailbox via `prepare_attachment_upload`. */
+export interface DraftAttachmentUploadReference {
+  uploadId: string;
+}
+
+/** Either a mailbox-resident file or a staged local upload. */
+export type DraftAttachmentSpec = DraftAttachmentReference | DraftAttachmentUploadReference;
+
+export function isUploadedAttachmentReference(
+  spec: DraftAttachmentSpec,
+): spec is DraftAttachmentUploadReference {
+  return 'uploadId' in spec;
+}
+
+/** A staged local file whose bytes have been fetched and verified by the gateway. */
+export interface DraftUploadedAttachment {
+  filename: string;
+  mimeType: string;
+  data: Uint8Array;
+}
+
+/** What a draft carries after the call, as the provider reports it. */
+export interface DraftAttachmentSummary {
+  filename: string;
+  mimeType: string;
+  size?: number;
 }
 
 // ---- Draft and delivery contract ----
@@ -74,6 +190,7 @@ export interface AccessTokenProvider {
 
 export interface ProviderDraftInput {
   to: string[];
+  /** Addresses in copy, already validated and deduplicated by the gateway. */
   cc?: string[];
   /** Optional verified sending identity of the mailbox (primary address or alias). */
   from?: string;
@@ -83,6 +200,10 @@ export interface ProviderDraftInput {
   textBody?: string;
   htmlBody?: string;
   replyTo?: string;
+  /** Files to copy into the draft, from messages of this mailbox. */
+  attachments?: DraftAttachmentReference[];
+  /** Staged local files to attach directly to the draft. */
+  uploadedAttachments?: DraftUploadedAttachment[];
 }
 
 export interface ProviderReplyDraftInput {
@@ -98,10 +219,19 @@ export interface ProviderReplyDraftInput {
   quoteOriginal?: boolean;
   /** IANA time zone for the quote attribution line (default UTC). */
   quoteTimeZone?: string;
+  /** Files to copy into the draft, from messages of this mailbox. */
+  attachments?: DraftAttachmentReference[];
+  /** Staged local files to attach directly to the draft. */
+  uploadedAttachments?: DraftUploadedAttachment[];
 }
 
 export interface ProviderDraftUpdate {
   to?: string[];
+  /**
+   * Replaces the draft's cc list; an empty list removes every cc address.
+   * Absent: the draft keeps its cc, also when the body is replaced.
+   */
+  cc?: string[];
   /** Optional verified sending identity of the mailbox (primary address or alias). */
   from?: string;
   /** Display name to pair with `from`; adapters format it per provider. */
@@ -116,6 +246,16 @@ export interface ProviderDraftUpdate {
   quoteOriginalMessageId?: string;
   /** IANA time zone for the quote attribution line (default UTC). */
   quoteTimeZone?: string;
+  /**
+   * Files to add to the draft, from messages of this mailbox. The files the
+   * draft already carries are always kept, also when the body is replaced.
+   */
+  addAttachments?: DraftAttachmentReference[];
+  /**
+   * Staged local files to add to the draft. The files the draft already carries
+   * are always kept, also when the body is replaced.
+   */
+  addUploadedAttachments?: DraftUploadedAttachment[];
 }
 
 export interface ProviderDraftSnapshot {
@@ -129,11 +269,18 @@ export interface ProviderDraftSnapshot {
   providerWebUrl?: string;
   subject?: string;
   to?: string[];
+  /** The draft's cc addresses; absent when it has none or the provider did not report them. */
+  cc?: string[];
   /**
    * True when the provider's original quote could not be preserved and the
    * gateway rebuilt it from the source message.
    */
   quoteRebuilt?: boolean;
+  /**
+   * The draft's files after a call that attached some. Absent when the call
+   * attached nothing: a create or an update without files does not list them.
+   */
+  attachments?: DraftAttachmentSummary[];
 }
 
 export interface ProviderSendReceipt {

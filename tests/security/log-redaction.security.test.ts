@@ -22,6 +22,12 @@ describe('security log redaction', () => {
       signature: 'gmail-signature-must-not-leak',
       signatureHtml: 'signature-html-must-not-leak',
       signatureText: 'signature-text-must-not-leak',
+      uploadUrl: 'https://r2.example/bucket/key?X-Amz-Signature=must-not-leak',
+      downloadUrl: 'https://r2.example/bucket/key?X-Amz-Signature=download-must-not-leak',
+      presignedUrl: 'https://r2.example/presigned-must-not-leak',
+      accessKeyId: 'access-key-must-not-leak',
+      secretAccessKey: 'secret-access-key-must-not-leak',
+      fileData: 'raw-zip-bytes-must-not-leak',
     };
 
     logger.info({ provider: { ...secrets }, safe: 'visible-marker' });

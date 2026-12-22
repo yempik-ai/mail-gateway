@@ -7,6 +7,7 @@ import {
   GOOGLE_GMAIL_SCOPES,
   GOOGLE_REFRESH_TOKEN_KIND,
   type CompleteConnectionInput,
+  type MarkTokenRefreshedOptions,
   type OAuthMailbox,
   type OAuthStore,
 } from '../../packages/oauth/src/index.js';
@@ -30,6 +31,7 @@ interface FakeStore {
   errors: { mailboxId: string; errorCode: string }[];
   revoked: string[];
   refreshed: string[];
+  refreshCalls: { mailboxId: string; options?: MarkTokenRefreshedOptions }[];
 }
 
 function createFakeStore(mailbox: OAuthMailbox | undefined = MAILBOX): FakeStore {
@@ -37,11 +39,13 @@ function createFakeStore(mailbox: OAuthMailbox | undefined = MAILBOX): FakeStore
   const errors: { mailboxId: string; errorCode: string }[] = [];
   const revoked: string[] = [];
   const refreshed: string[] = [];
+  const refreshCalls: { mailboxId: string; options?: MarkTokenRefreshedOptions }[] = [];
   return {
     completed,
     errors,
     revoked,
     refreshed,
+    refreshCalls,
     store: {
       getMailbox: (mailboxId) =>
         Promise.resolve(mailbox && mailbox.id === mailboxId ? mailbox : undefined),
@@ -58,8 +62,9 @@ function createFakeStore(mailbox: OAuthMailbox | undefined = MAILBOX): FakeStore
         return Promise.resolve();
       },
       getActiveRefreshToken: () => Promise.resolve(undefined),
-      markTokenRefreshed: (mailboxId) => {
+      markTokenRefreshed: (mailboxId, options) => {
         refreshed.push(mailboxId);
+        refreshCalls.push(options === undefined ? { mailboxId } : { mailboxId, options });
         return Promise.resolve();
       },
     },
@@ -342,5 +347,27 @@ describe('Google access token refresh', () => {
     const { fetchImpl } = createFakeFetch({});
     const service = createService(fake, fetchImpl);
     await expectGatewayError(service.getAccessToken(MAILBOX.id, CORRELATION_ID), 'AUTH_REQUIRED');
+  });
+
+  it('persists a rotated refresh token when Google returns one', async () => {
+    const fake = createFakeStore();
+    const { encryptToken } = await import('../../packages/security/src/index.js');
+    fake.store.getActiveRefreshToken = () =>
+      Promise.resolve(encryptToken('old-google-refresh', KEYRING));
+    const { fetchImpl } = createFakeFetch({
+      token: () =>
+        jsonResponse(200, {
+          access_token: 'new-access-token',
+          refresh_token: 'new-google-refresh',
+          expires_in: 3600,
+        }),
+    });
+    const service = createService(fake, fetchImpl);
+
+    await service.getAccessToken(MAILBOX.id, CORRELATION_ID);
+    const rotated = fake.refreshCalls[0]?.options?.rotatedRefreshToken;
+    expect(rotated?.provider).toBe('gmail');
+    expect(rotated?.tokenKind).toBe(GOOGLE_REFRESH_TOKEN_KIND);
+    expect(decryptToken(rotated!.encryptedRefreshToken, KEYRING)).toBe('new-google-refresh');
   });
 });

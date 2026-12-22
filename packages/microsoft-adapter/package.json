@@ -11,7 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -b tsconfig.json --pretty false",
     "lint": "eslint src",
-    "test": "vitest run --root ../.. tests/unit/microsoft-adapter.query.test.ts tests/unit/microsoft-adapter.normalize.test.ts tests/unit/microsoft-adapter.drafts.test.ts"
+    "test": "vitest run --root ../.. tests/unit/microsoft-adapter.query.test.ts tests/unit/microsoft-adapter.normalize.test.ts tests/unit/microsoft-adapter.drafts.test.ts tests/unit/microsoft-adapter.attachments.test.ts tests/unit/inbox-changes.test.ts"
   },
   "dependencies": {
     "@yempik/core": "workspace:*"

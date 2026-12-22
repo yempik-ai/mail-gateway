@@ -262,6 +262,127 @@ describe('appendSignature', () => {
     expect(signed.html).toContain('class="gmail_signature"');
     expect(signed.html).toMatch(/>Alex<br>R&amp;D &lt;Example&gt;<\/div>$/u);
   });
+
+  it('preserves table layout, link styles, logo styles and tel: links in html signatures', () => {
+    const signatureHtml = [
+      '<table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;color:#101110;">',
+      '<tr>',
+      '<td style="padding:0 14px 0 0;vertical-align:top;">',
+      '<a href="https://www.yempik.com/" style="text-decoration:none;"><img src="https://www.yempik.com/brand/yempik-icon-192.png" width="48" height="48" alt="Yempik" style="display:block;border:0;border-radius:10px;"></a>',
+      '</td>',
+      '<td style="padding:0 0 0 14px;vertical-align:top;border-left:1px solid #e3e3df;">',
+      '<div style="font-size:15px;line-height:20px;font-weight:700;color:#101110;">Alex Morgan</div>',
+      '<div style="font-size:13px;line-height:19px;"><a href="tel:+1 555-010-0100" style="color:#101110;text-decoration:none;">+1 555 010 0100</a> <a href="https://www.yempik.com/" style="color:#e9683c;text-decoration:underline;font-weight:600;">yempik.com</a></div>',
+      '</td>',
+      '</tr>',
+      '</table>',
+    ].join('');
+
+    const signed = appendSignature(BODY, { html: signatureHtml });
+    expect(signed.html).toContain(
+      '<table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;color:#101110">',
+    );
+    expect(signed.html).toContain('<td style="padding:0 14px 0 0;vertical-align:top">');
+    expect(signed.html).toContain(
+      '<a href="https://www.yempik.com/" style="text-decoration:none">',
+    );
+    expect(signed.html).toContain(
+      '<img src="https://www.yempik.com/brand/yempik-icon-192.png" width="48" height="48" alt="Yempik" style="display:block;border:0;border-radius:10px">',
+    );
+    expect(signed.html).toContain(
+      '<div style="font-size:15px;line-height:20px;font-weight:700;color:#101110">Alex Morgan</div>',
+    );
+    expect(signed.html).toContain(
+      '<a href="tel:+1 555-010-0100" style="color:#101110;text-decoration:none">+1 555 010 0100</a>',
+    );
+    expect(signed.html).toContain(
+      '<a href="https://www.yempik.com/" style="color:#e9683c;text-decoration:underline;font-weight:600">yempik.com</a>',
+    );
+  });
+
+  it('accepts valid keyword and numeric variants of the extended signature styles', () => {
+    const signed = appendSignature(BODY, {
+      html:
+        '<table style="border-collapse:separate"><tr>' +
+        '<td style="vertical-align:middle"><span style="font-weight:bold">A</span><span style="font-weight:900">B</span><span style="font-weight:100">C</span></td>' +
+        '<td><img src="https://cdn.example/a.png" style="display:inline-block;border:none;border-radius:4px 8px 4px 8px;vertical-align:text-bottom"></td>' +
+        '<td><a href="tel:+15550100100" style="color:rgb(233,104,60);font-weight:bolder">Call</a></td>' +
+        '</tr></table>',
+    });
+
+    expect(signed.html).toContain('<table style="border-collapse:separate">');
+    expect(signed.html).toContain('<td style="vertical-align:middle">');
+    expect(signed.html).toContain('<span style="font-weight:bold">A</span>');
+    expect(signed.html).toContain('<span style="font-weight:900">B</span>');
+    expect(signed.html).toContain('<span style="font-weight:100">C</span>');
+    expect(signed.html).toContain(
+      '<img src="https://cdn.example/a.png" style="display:inline-block;border:none;border-radius:4px 8px 4px 8px;vertical-align:text-bottom">',
+    );
+    expect(signed.html).toContain(
+      '<a href="tel:+15550100100" style="color:rgb(233,104,60);font-weight:bolder">Call</a>',
+    );
+  });
+
+  it('strips dangerous CSS, out-of-pattern values, tag-mismatched properties and unsafe hrefs in signatures', () => {
+    const signed = appendSignature(BODY, {
+      html: [
+        '<table style="border-collapse:inherit;position:fixed;background-image:url(https://evil/bg.png);@import url(https://evil/x.css)">',
+        '<tr><td style="border-collapse:collapse;vertical-align:10px;font-weight:99;font-weight:901;font-weight:expression(alert(1))">',
+        '<img src="https://cdn.example/logo.png" style="display:none;border:1px solid red;border-radius:-5px;border-radius:url(https://evil/x);position:absolute">',
+        '<img src="tel:+15550100100" alt="bad">',
+        '<a href="javascript:alert(1)" style="color:url(https://evil/x);text-decoration:line-through;position:fixed;margin:10px;display:block;font-weight:1000">bad-link</a>',
+        '<a href="tel:+39320;ext=123">bad-tel-semi</a>',
+        '<a href="tel:+39(320)123">bad-tel-paren</a>',
+        '<a href="tel:+39+320">bad-tel-plus</a>',
+        '<a href="tel:+">bad-tel-empty</a>',
+        '<a href="tel:+39320&#10;123">bad-tel-nl</a>',
+        '<a href="tel:javascript:alert(1)">bad-tel-js</a>',
+        '<div style="display:block;border:0;border-radius:10px;text-decoration:none;background-image:url(https://evil/x)">plain</div>',
+        '</td></tr></table>',
+      ].join(''),
+    });
+
+    expect(signed.html).not.toContain('position');
+    expect(signed.html).not.toContain('background-image');
+    expect(signed.html).not.toContain('@import');
+    expect(signed.html).not.toContain('url(');
+    expect(signed.html).not.toContain('expression(');
+    expect(signed.html).not.toContain('javascript:');
+    expect(signed.html).not.toContain('tel:');
+    expect(signed.html).not.toContain('border-collapse');
+    expect(signed.html).not.toContain('vertical-align');
+    expect(signed.html).not.toContain('font-weight');
+    expect(signed.html).not.toContain('text-decoration');
+    expect(signed.html).not.toContain('display');
+    expect(signed.html).not.toContain('border:');
+    expect(signed.html).not.toContain('border-radius');
+    expect(signed.html).not.toContain('alt="bad"');
+    expect(signed.html).toContain('<img src="https://cdn.example/logo.png">');
+    expect(signed.html).toContain('<a>bad-link</a>');
+    expect(signed.html).toContain('<a>bad-tel-semi</a>');
+    expect(signed.html).toContain('<div>plain</div>');
+  });
+
+  it('keeps body rendering strict (Markdown and HTML bodies still strip signature-only styles and tel:)', () => {
+    const md = renderEmailBody({
+      markdown:
+        '<a href="tel:+15550100100" style="color:#e9683c;text-decoration:none;font-weight:700">Call</a>',
+    });
+    expect(md.html).toContain('<a>Call</a>');
+    expect(md.html).not.toContain('tel:');
+    expect(md.html).not.toContain('color:#e9683c');
+
+    const html = renderEmailBody({
+      html:
+        '<table style="border-collapse:collapse"><tr><td style="vertical-align:top">' +
+        '<div style="font-weight:700"><a href="tel:+15550100100" style="color:#e9683c;text-decoration:none">Call</a></div>' +
+        '<img src="https://cdn.example/logo.png" style="display:block;border:0;border-radius:10px">' +
+        '</td></tr></table>',
+    });
+    expect(html.html).toBe(
+      '<table><tr><td><div><a>Call</a></div><img src="https://cdn.example/logo.png"></td></tr></table>',
+    );
+  });
 });
 
 describe('appendQuotedOriginal', () => {
@@ -325,6 +446,21 @@ describe('appendQuotedOriginal', () => {
     expect(quoted.text).toBe(
       'Hi Mario\n\nOn Mon, Nov 2, 2026 at 10:15 AM Alex Morgan <alex@example.com> wrote:\n' +
         '> Hello\n> world\n>\n>> old',
+    );
+  });
+
+  it('preserves extended signature styles and validated tel: links inside quoted originals', () => {
+    const quoted = appendQuotedOriginal(BODY, {
+      from,
+      htmlBody:
+        '<table style="border-collapse:collapse"><tr><td style="vertical-align:top">' +
+        '<a href="tel:+15550100100" style="color:#e9683c;text-decoration:none;font-weight:600">+1 555 010 0100</a>' +
+        '</td></tr></table>',
+    });
+    expect(quoted.html).toContain('<table style="border-collapse:collapse">');
+    expect(quoted.html).toContain('<td style="vertical-align:top">');
+    expect(quoted.html).toContain(
+      '<a href="tel:+15550100100" style="color:#e9683c;text-decoration:none;font-weight:600">+1 555 010 0100</a>',
     );
   });
 });

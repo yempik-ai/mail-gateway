@@ -144,6 +144,7 @@ export function registerMicrosoftOAuthRoutes(
           operation: 'oauth_microsoft_callback',
           result: 'failed',
           errorCode: gatewayError.code,
+          metadata: { message: gatewayError.message },
         });
         await reply
           .code(gatewayErrorHttpStatus(gatewayError.code))

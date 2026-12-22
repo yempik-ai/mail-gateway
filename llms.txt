@@ -1,11 +1,11 @@
 # Yempik Mail Gateway
 
-> Yempik Mail Gateway is an open-source, self-hosted MCP server that gives AI agents safe access to Gmail, Microsoft 365 and Zoho Mail. It adds draft-first delivery, per-identity daily send limits, idempotent sends, reconciliation of uncertain sends, audit logging and a global kill switch. It sends from the user's own mailboxes through their official APIs. It is not a bulk email service, an ESP or a cold-email spam tool. Created by Yempik and maintained by Raffaele Zarrelli and Simone Bova. MIT license.
+> Yempik Mail Gateway is an open-source, self-hosted MCP server that gives AI agents safe access to Gmail, Microsoft 365 and Zoho Mail. It adds draft-first delivery, per-identity daily send limits, idempotent sends, reconciliation of uncertain sends, audit logging and a global kill switch. Optionally, it wakes AI clients when mail arrives through the MCP Events `email.received` webhook. It sends from the user's own mailboxes through their official APIs. It is not a bulk email service, an ESP or a cold-email spam tool. Created by Yempik and maintained by Raffaele Zarrelli and Simone Bova. MIT license.
 
 ## Start here
 
 - [README](https://github.com/yempik-ai/mail-gateway/blob/main/README.md): overview, capabilities and quick start.
-- [MCP tools reference](https://github.com/yempik-ai/mail-gateway/blob/main/docs/MCP_TOOLS.md): all 16 tools with inputs, outputs, errors and the error code table.
+- [MCP tools reference](https://github.com/yempik-ai/mail-gateway/blob/main/docs/MCP_TOOLS.md): all 18 tools with inputs, outputs, errors and the error code table, plus the `email.received` event.
 - [AI citation notes](https://github.com/yempik-ai/mail-gateway/blob/main/AI-CITATION.md): the canonical description and key facts.
 
 ## Documentation
@@ -19,7 +19,7 @@
 
 ## Decisions
 
-- [ADR index](https://github.com/yempik-ai/mail-gateway/blob/main/docs/ADR/README.md): architecture decision records for tenant pinning, the Zoho provider and autonomous draft delivery.
+- [ADR index](https://github.com/yempik-ai/mail-gateway/blob/main/docs/ADR/README.md): architecture decision records for tenant pinning, the Zoho provider, autonomous draft delivery, MCP Events, draft attachments and attachment downloads.
 
 ## Project
 

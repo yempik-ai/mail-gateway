@@ -81,7 +81,9 @@ export async function sendDraft(
   try {
     const receipt = await withProviderTimeout(
       adapter.sendDraft(existing.providerDraftId),
-      timeoutMs,
+      // Zoho delivers by copying the draft, files included, into a new
+      // message: that send moves the files and gets the longer bound.
+      mailbox.provider === 'zoho' ? Math.max(timeoutMs, ctx.attachmentTimeoutMs) : timeoutMs,
       existing.mailboxId,
       correlationId,
     );
@@ -96,12 +98,14 @@ export async function sendDraft(
     return sentResult(sent, false);
   } catch (error) {
     const providerError = toGatewayFailure(error, correlationId);
+    // A failure the adapter raised before its delivery request is definitive.
     const uncertain =
       providerAccepted ||
-      providerError.code === 'PROVIDER_TIMEOUT' ||
-      providerError.code === 'PROVIDER_UNAVAILABLE' ||
-      providerError.code === 'DATABASE_ERROR' ||
-      providerError.code === 'INTERNAL_ERROR';
+      (providerError.deliveryNotAttempted !== true &&
+        (providerError.code === 'PROVIDER_TIMEOUT' ||
+          providerError.code === 'PROVIDER_UNAVAILABLE' ||
+          providerError.code === 'DATABASE_ERROR' ||
+          providerError.code === 'INTERNAL_ERROR'));
     // If persistence is temporarily unavailable, the row remains `sending`.
     // That state is itself fail-closed and prevents a duplicate provider call.
     await store

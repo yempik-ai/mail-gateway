@@ -2,7 +2,7 @@ import pino, { type DestinationStream, type Logger, type LoggerOptions } from 'p
 
 const REDACTED = '[Redacted]';
 const SENSITIVE_KEY =
-  /(?:access|refresh|session|id)?token|secret|password|credential|authorization(?:code)?|cookie|body|mime|attachment|signature/i;
+  /(?:access|refresh|session|id)?token|secret|password|credential|authorization(?:code)?|cookie|body|mime|attachment|signature|(?:upload|download|presigned|signed)url|accesskey|filedata/i;
 
 function redactSensitiveValues(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactSensitiveValues);
@@ -48,6 +48,14 @@ export function createLogger(options: LoggerFactoryOptions = {}): Logger {
         'signature',
         'signatureHtml',
         'signatureText',
+        // Presigned URLs carry SigV4 signatures; storage keys and file bytes must never log.
+        'uploadUrl',
+        'downloadUrl',
+        'presignedUrl',
+        'signedUrl',
+        'accessKeyId',
+        'secretAccessKey',
+        'fileData',
       ],
       censor: REDACTED,
     },
