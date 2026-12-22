@@ -1,14 +1,34 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { and, eq, gt, isNull, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, sql, type SQL } from 'drizzle-orm';
 import { mcpClients, mcpOauthGrants, type Database } from '@yempik/database';
 import { verifyClientSecret } from '@yempik/security';
 import type { AuditWriter } from '@yempik/observability';
 import type { GatewayConfig } from '@yempik/core';
 import { sha256Base64Url } from './mcp-oauth.js';
 
+/** How the client authenticated: an OAuth bearer token, or Basic (or legacy header) credentials. */
+export type McpAuthMethod = 'bearer' | 'basic';
+
 export interface McpAuthContext {
   mcpClientId: string;
   correlationId: string;
+  method: McpAuthMethod;
+}
+
+/**
+ * The client conditions every MCP request must meet, whatever the
+ * credentials: enabled, allowlisted, of this deployment's environment, not
+ * revoked. Basic and legacy credentials must also be in MCP_CLIENT_ALLOWLIST.
+ * Shared with MCP Events delivery, which must stop exactly when MCP access
+ * stops.
+ */
+export function mcpClientAccess(environment: string): SQL[] {
+  return [
+    eq(mcpClients.enabled, true),
+    eq(mcpClients.allowlisted, true),
+    eq(mcpClients.environment, environment),
+    isNull(mcpClients.revokedAt),
+  ];
 }
 
 export type AuthenticatedRequest = FastifyRequest & { mcpAuth?: McpAuthContext };
@@ -94,10 +114,7 @@ export function createMcpAuthenticationMiddleware(
             eq(mcpOauthGrants.kind, 'access'),
             isNull(mcpOauthGrants.consumedAt),
             gt(mcpOauthGrants.expiresAt, new Date()),
-            eq(mcpClients.enabled, true),
-            eq(mcpClients.allowlisted, true),
-            eq(mcpClients.environment, config.NODE_ENV),
-            isNull(mcpClients.revokedAt),
+            ...mcpClientAccess(config.NODE_ENV),
           ),
         )
         .limit(1);
@@ -117,7 +134,11 @@ export function createMcpAuthenticationMiddleware(
         result: 'succeeded',
         metadata: { method: 'bearer' },
       });
-      (request as AuthenticatedRequest).mcpAuth = { mcpClientId: client.id, correlationId };
+      (request as AuthenticatedRequest).mcpAuth = {
+        mcpClientId: client.id,
+        correlationId,
+        method: 'bearer',
+      };
       return;
     }
 
@@ -130,15 +151,7 @@ export function createMcpAuthenticationMiddleware(
     const rows = await database
       .select()
       .from(mcpClients)
-      .where(
-        and(
-          eq(mcpClients.id, credentials.id),
-          eq(mcpClients.enabled, true),
-          eq(mcpClients.allowlisted, true),
-          eq(mcpClients.environment, config.NODE_ENV),
-          isNull(mcpClients.revokedAt),
-        ),
-      )
+      .where(and(eq(mcpClients.id, credentials.id), ...mcpClientAccess(config.NODE_ENV)))
       .limit(1);
     const client = rows[0];
     const valid = client ? await verifyClientSecret(credentials.secret, client.secretHash) : false;
@@ -158,6 +171,10 @@ export function createMcpAuthenticationMiddleware(
       operation: 'mcp_authentication',
       result: 'succeeded',
     });
-    (request as AuthenticatedRequest).mcpAuth = { mcpClientId: client.id, correlationId };
+    (request as AuthenticatedRequest).mcpAuth = {
+      mcpClientId: client.id,
+      correlationId,
+      method: 'basic',
+    };
   };
 }

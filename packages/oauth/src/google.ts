@@ -1,3 +1,10 @@
+import {
+  bookkeepingWithinDeadline,
+  tokenRequestFailure,
+  tokenRequestSignal,
+  withinDeadline,
+  type AccessTokenOptions,
+} from './token-request.js';
 import { GatewayError } from '@yempik/core';
 import { decryptToken, encryptToken, type TokenKeyring } from '@yempik/security';
 import { createOAuthState, DEFAULT_STATE_TTL_MS, verifyOAuthState } from './state.js';
@@ -49,7 +56,11 @@ export interface GoogleOAuthService {
     params: GoogleCallbackParams,
     correlationId: string,
   ): Promise<GoogleConnectionResult>;
-  getAccessToken(mailboxId: string, correlationId: string): Promise<GoogleAccessToken>;
+  getAccessToken(
+    mailboxId: string,
+    correlationId: string,
+    options?: AccessTokenOptions,
+  ): Promise<GoogleAccessToken>;
 }
 
 export function normalizeEmailAddress(address: string): string {
@@ -107,6 +118,7 @@ export function createGoogleOAuthService(options: GoogleOAuthServiceOptions): Go
   async function exchangeToken(
     body: URLSearchParams,
     correlationId: string,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     let response: Response;
     try {
@@ -114,13 +126,10 @@ export function createGoogleOAuthService(options: GoogleOAuthServiceOptions): Go
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
+        ...tokenRequestSignal(signal),
       });
     } catch (error) {
-      throw new GatewayError('PROVIDER_UNAVAILABLE', 'Google token endpoint is unreachable', {
-        retryable: true,
-        correlationId,
-        cause: error,
-      });
+      throw tokenRequestFailure('Google', error, correlationId, signal !== undefined);
     }
     const payload = await readJson(response);
     if (!response.ok) {
@@ -250,12 +259,20 @@ export function createGoogleOAuthService(options: GoogleOAuthServiceOptions): Go
       return { mailboxId: mailbox.id, emailAddress: actualAddress, scopes: grantedScopes };
     },
 
-    async getAccessToken(mailboxId, correlationId) {
-      const mailbox = await requireGmailMailbox(mailboxId, correlationId);
-      const encrypted = await store.getActiveRefreshToken(
-        mailbox.id,
-        'gmail',
-        GOOGLE_REFRESH_TOKEN_KIND,
+    async getAccessToken(mailboxId, correlationId, options) {
+      // Under a deadline (the cron path) no store call may outlast it.
+      const signal = options?.signal;
+      const mailbox = await withinDeadline(
+        requireGmailMailbox(mailboxId, correlationId),
+        signal,
+        'Google',
+        correlationId,
+      );
+      const encrypted = await withinDeadline(
+        store.getActiveRefreshToken(mailbox.id, 'gmail', GOOGLE_REFRESH_TOKEN_KIND),
+        signal,
+        'Google',
+        correlationId,
       );
       if (!encrypted) {
         throw new GatewayError('AUTH_REQUIRED', `Mailbox ${mailboxId} is not connected`, {
@@ -264,20 +281,27 @@ export function createGoogleOAuthService(options: GoogleOAuthServiceOptions): Go
         });
       }
 
+      const currentRefreshToken = decryptToken(encrypted, keyring);
       let tokenPayload: Record<string, unknown>;
       try {
         tokenPayload = await exchangeToken(
           new URLSearchParams({
             grant_type: 'refresh_token',
-            refresh_token: decryptToken(encrypted, keyring),
+            refresh_token: currentRefreshToken,
             client_id: clientId,
             client_secret: clientSecret,
           }),
           correlationId,
+          signal,
         );
       } catch (error) {
         if (error instanceof GatewayError && error.code === 'TOKEN_REVOKED') {
-          await store.markConnectionRevoked(mailbox.id, 'gmail');
+          await withinDeadline(
+            store.markConnectionRevoked(mailbox.id, 'gmail'),
+            signal,
+            'Google',
+            correlationId,
+          );
         }
         throw error;
       }
@@ -293,7 +317,29 @@ export function createGoogleOAuthService(options: GoogleOAuthServiceOptions): Go
         typeof tokenPayload.expires_in === 'number' && tokenPayload.expires_in > 0
           ? tokenPayload.expires_in
           : 3600;
-      await store.markTokenRefreshed(mailbox.id);
+      const returnedRefreshToken = tokenPayload.refresh_token;
+      const rotatedRefreshToken =
+        typeof returnedRefreshToken === 'string' &&
+        returnedRefreshToken.length > 0 &&
+        returnedRefreshToken !== currentRefreshToken
+          ? {
+              provider: 'gmail' as const,
+              tokenKind: GOOGLE_REFRESH_TOKEN_KIND,
+              encryptedRefreshToken: encryptToken(returnedRefreshToken, keyring),
+            }
+          : undefined;
+      const refreshOptions = {
+        ...(signal === undefined ? {} : { bounded: true }),
+        ...(rotatedRefreshToken === undefined ? {} : { rotatedRefreshToken }),
+      };
+      await bookkeepingWithinDeadline(
+        Object.keys(refreshOptions).length === 0
+          ? store.markTokenRefreshed(mailbox.id)
+          : store.markTokenRefreshed(mailbox.id, refreshOptions),
+        signal,
+        'Google',
+        correlationId,
+      );
       return { accessToken, expiresAt: new Date(Date.now() + expiresInSeconds * 1000) };
     },
   };

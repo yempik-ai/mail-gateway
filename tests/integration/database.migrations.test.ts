@@ -317,4 +317,43 @@ describe.skipIf(skipReason !== undefined)('database migrations on PostgreSQL', (
     expect(outcomes.sort()).toEqual([false, true]);
     expect(await store.findUsableGrant('code-hash', 'code', now)).toBeUndefined();
   });
+
+  it('keeps the staged download ledger against the real schema', async () => {
+    const { createDatabaseAttachmentDownloadStore } =
+      await import('../../apps/mcp-server/src/attachments/download-store-postgres.js');
+    await scoped.pool.query(
+      `INSERT INTO mcp_clients (id, display_name, secret_hash, environment)
+       VALUES ('download-client', 'Download client', 'hash', 'test')`,
+    );
+    const store = createDatabaseAttachmentDownloadStore(scoped.db);
+    const correlationId = 'b0a1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d';
+    const now = new Date('2026-12-22T09:00:00.000Z');
+    const later = new Date(now.getTime() + 10 * 60_000);
+    const row = (id: string, expiresAt: Date) => ({
+      id,
+      mcpClientId: 'download-client',
+      mailboxId: 'gmail-main',
+      storageKey: `downloads/gmail-main/${id}`,
+      sizeBytes: 4096,
+      expiresAt,
+      now,
+    });
+    const active = '6f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b';
+    const expired = '0a1b2c3d-4e5f-4a6b-9c8d-7e6f5a4b3c2d';
+
+    await store.insertDownload(row(active, later), correlationId);
+    await store.insertDownload(row(expired, now), correlationId);
+
+    // An expired copy holds no place, and it is the only one the sweep sees.
+    expect(await store.countActiveByMailbox('gmail-main', now, correlationId)).toBe(1);
+    expect(await store.listExpiredUndeleted(now, 10, correlationId)).toMatchObject([
+      { id: expired, storageKey: `downloads/gmail-main/${expired}`, sizeBytes: 4096 },
+    ]);
+
+    await store.markDeleted(expired, now, correlationId);
+    expect(await store.listExpiredUndeleted(now, 10, correlationId)).toEqual([]);
+    expect(await store.purgeDeletedBefore(now, correlationId)).toBe(0);
+    expect(await store.purgeDeletedBefore(later, correlationId)).toBe(1);
+    expect(await store.countActiveByMailbox('gmail-main', now, correlationId)).toBe(1);
+  });
 });

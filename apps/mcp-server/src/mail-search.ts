@@ -11,10 +11,12 @@ import { inArray } from 'drizzle-orm';
 import { mailboxes, type Database } from '@yempik/database';
 import { GatewayError } from '@yempik/core';
 import type {
+  AttachmentContent,
   GatewayErrorCode,
   MailProviderAdapter,
   MailboxConnectionStatus,
   MailboxProvider,
+  MessageIdType,
   NormalizedEmail,
   NormalizedSearchQuery,
   NormalizedThread,
@@ -110,11 +112,22 @@ export interface GetEmailInput {
   mailboxId: string;
   messageId: string;
   includeBody?: boolean | undefined;
+  /** `immutable` when `messageId` came from an `email.received` event. */
+  idType?: MessageIdType | undefined;
+}
+
+export interface ReadAttachmentInput {
+  mailboxId: string;
+  messageId: string;
+  /** `attachmentId` of the file, from the `attachments` list of `get_email`. */
+  attachmentId: string;
 }
 
 export interface GetThreadInput {
   mailboxId: string;
   threadId: string;
+  /** `immutable` to receive message ids in the form events carry. */
+  idType?: MessageIdType | undefined;
 }
 
 export interface MailboxFailure {
@@ -431,7 +444,10 @@ export async function getEmailFromMailbox(
   const mailbox = resolveSingleMailbox(await store.listMailboxes(), input.mailboxId, correlationId);
   const adapter = requireAdapter(adapterFactory, mailbox, correlationId);
   const email = await withProviderTimeout(
-    adapter.getEmail(input.messageId, { includeBody: input.includeBody ?? true }),
+    adapter.getEmail(input.messageId, {
+      includeBody: input.includeBody ?? true,
+      ...(input.idType === undefined ? {} : { idType: input.idType }),
+    }),
     timeoutMs,
     mailbox.id,
     correlationId,
@@ -450,7 +466,9 @@ export async function getThreadFromMailbox(
   const mailbox = resolveSingleMailbox(await store.listMailboxes(), input.mailboxId, correlationId);
   const adapter = requireAdapter(adapterFactory, mailbox, correlationId);
   const thread = await withProviderTimeout(
-    adapter.getThread(input.threadId),
+    input.idType === undefined
+      ? adapter.getThread(input.threadId)
+      : adapter.getThread(input.threadId, { idType: input.idType }),
     timeoutMs,
     mailbox.id,
     correlationId,
@@ -459,10 +477,44 @@ export async function getThreadFromMailbox(
   return thread;
 }
 
+/**
+ * The bytes of one file of a message, for a download. The caller owns the
+ * deadline: a file transfer needs longer than `PROVIDER_TIMEOUT_MS`, so the
+ * read is bound by `signal` alone.
+ */
+export async function readAttachmentFromMailbox(
+  options: MailReadOptions & { input: ReadAttachmentInput; signal: AbortSignal },
+): Promise<AttachmentContent> {
+  const { store, adapterFactory, correlationId, input, signal } = options;
+  const now = options.now ?? (() => new Date());
+
+  const mailbox = resolveSingleMailbox(await store.listMailboxes(), input.mailboxId, correlationId);
+  const adapter = requireAdapter(adapterFactory, mailbox, correlationId);
+  if (adapter.readAttachment === undefined) {
+    throw new GatewayError(
+      'UNSUPPORTED_OPERATION',
+      `The provider adapter of mailbox ${mailbox.id} cannot read attachment content`,
+      { retryable: false, correlationId },
+    );
+  }
+  const file = await adapter.readAttachment(
+    { messageId: input.messageId, attachmentId: input.attachmentId },
+    { signal },
+  );
+  await markRead(store, [mailbox.id], now());
+  return file;
+}
+
 export interface MailSearchService {
   searchAcrossMailboxes(input: SearchEmailsInput): Promise<SearchEmailsResult>;
   getEmailFromMailbox(input: GetEmailInput): Promise<NormalizedEmail>;
   getThreadFromMailbox(input: GetThreadInput): Promise<NormalizedThread>;
+  /** Fails unless the mailbox is registered, enabled and connected. No provider call. */
+  assertMailboxReadable(mailboxId: string): Promise<void>;
+  readAttachmentFromMailbox(
+    input: ReadAttachmentInput,
+    signal: AbortSignal,
+  ): Promise<AttachmentContent>;
 }
 
 export function createMailSearchService(options: MailReadOptions): MailSearchService {
@@ -477,6 +529,11 @@ export function createMailSearchService(options: MailReadOptions): MailSearchSer
     searchAcrossMailboxes: (input) => searchAcrossMailboxes({ ...base, input }),
     getEmailFromMailbox: (input) => getEmailFromMailbox({ ...base, input }),
     getThreadFromMailbox: (input) => getThreadFromMailbox({ ...base, input }),
+    assertMailboxReadable: async (mailboxId) => {
+      resolveSingleMailbox(await options.store.listMailboxes(), mailboxId, options.correlationId);
+    },
+    readAttachmentFromMailbox: (input, signal) =>
+      readAttachmentFromMailbox({ ...base, input, signal }),
   };
 }
 

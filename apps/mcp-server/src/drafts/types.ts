@@ -2,6 +2,8 @@
 // the store contract that moves these records lives in `store.ts`.
 
 import type {
+  DraftAttachmentSpec,
+  DraftAttachmentSummary,
   GatewayErrorCode,
   MailDraftAdapter,
   MailboxConnectionStatus,
@@ -134,6 +136,8 @@ export interface DraftBodyInput {
 export interface OutreachDraftInput extends DraftBodyInput {
   prospectId?: string | undefined;
   to: string;
+  /** Extra recipients in copy. They do not change the draft's identity, which stays `to`. */
+  cc?: string[] | undefined;
   subject: string;
 }
 
@@ -157,15 +161,21 @@ export interface CreateReplyDraftInput extends DraftBodyInput {
   includeSignature?: boolean | undefined;
   campaignId?: string | undefined;
   prospectId?: string | undefined;
+  /** Files to attach: mailbox references (from get_email) or staged uploadIds (from prepare_attachment_upload). */
+  attachments?: DraftAttachmentSpec[] | undefined;
 }
 
 export interface UpdateOutreachDraftInput extends DraftBodyInput {
   internalDraftId: string;
   subject?: string | undefined;
   to?: string | undefined;
+  /** Replaces the cc list; an empty list removes every cc address, absent keeps it. */
+  cc?: string[] | undefined;
   fromAddress?: string | undefined;
   /** Append the stored signature when the body is replaced (default true). */
   includeSignature?: boolean | undefined;
+  /** Files to add: mailbox references or staged uploadIds; the draft keeps the files it has. */
+  addAttachments?: DraftAttachmentSpec[] | undefined;
 }
 
 export interface DeleteOutreachDraftInput {
@@ -202,6 +212,10 @@ export interface UpdateOutreachDraftResult extends DraftSummary {
    * conversation history and the provider's quote layout are gone.
    */
   quoteRebuilt?: true | undefined;
+  /** The draft's cc addresses as the provider reports them; absent when it has none. */
+  cc?: string[] | undefined;
+  /** The draft's files after an update that added some. */
+  attachments?: DraftAttachmentSummary[] | undefined;
 }
 
 export interface SendDraftResult extends DraftSummary {
@@ -246,6 +260,10 @@ export interface DraftResult {
   errorCode?: GatewayErrorCode | undefined;
   /** What to do about `errorCode`, present where the code alone does not say it. */
   errorMessage?: string | undefined;
+  /** The draft's cc addresses as the provider reports them; absent when it has none. */
+  cc?: string[] | undefined;
+  /** The files a new reply draft carries, when the call attached some. */
+  attachments?: DraftAttachmentSummary[] | undefined;
 }
 
 export interface CreateOutreachDraftsResult {
@@ -287,6 +305,8 @@ export interface DraftSummary {
 export interface DraftStatusResult extends DraftSummary {
   /** False when the provider no longer holds the draft (deleted in Gmail/Outlook). */
   stillExists: boolean;
+  /** The draft's cc addresses, when the provider check answered and the draft has some. */
+  cc?: string[] | undefined;
   /** Set when the liveness check itself failed; `stillExists` stays optimistic then. */
   providerCheckErrorCode?: GatewayErrorCode | undefined;
   /** Present while the row waits for `reconcile_draft_send` to settle an uncertain send. */

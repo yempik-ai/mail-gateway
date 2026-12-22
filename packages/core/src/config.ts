@@ -124,6 +124,17 @@ export const gatewayConfigSchema = z.object({
   ADMIN_DASHBOARD_SECRET: optionalSecret(1),
   // Optional Sentry project DSN for unhandled server errors.
   SENTRY_DSN: z.preprocess((value) => (value === '' ? undefined : value), z.url().optional()),
+  // Optional S3-compatible object storage for staging local draft attachment
+  // uploads (Cloudflare R2, AWS S3, Supabase Storage S3, MinIO). All four
+  // required values must be set together to enable `prepare_attachment_upload`.
+  ATTACHMENT_STORAGE_ENDPOINT: optionalSecret(1),
+  ATTACHMENT_STORAGE_BUCKET: optionalSecret(1),
+  ATTACHMENT_STORAGE_REGION: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().min(1).default('auto'),
+  ),
+  ATTACHMENT_STORAGE_ACCESS_KEY_ID: optionalSecret(1),
+  ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: optionalSecret(1),
   // Time zone of the "On <date> <sender> wrote:" line quoted below replies.
   // Validated at boot: an unknown zone would otherwise surface only as a
   // silently dropped date in the first reply draft.
@@ -147,7 +158,16 @@ export const gatewayConfigSchema = z.object({
   ),
 });
 
-export type GatewayConfig = z.infer<typeof gatewayConfigSchema>;
+export type GatewayConfig = z.infer<typeof gatewayConfigSchema> & {
+  /**
+   * Bearer secret of the internal cron route (Vercel Cron sends it as
+   * `Authorization: Bearer <CRON_SECRET>`). Read, and required, only while
+   * MAIL_EVENTS is 'true'; otherwise the variable is ignored entirely.
+   */
+  CRON_SECRET?: string;
+};
+
+const CRON_SECRET_MIN_LENGTH = 16;
 
 /**
  * ChatGPT issues a unique callback per custom connector:
@@ -196,7 +216,110 @@ export function loadGatewayConfig(environment: NodeJS.ProcessEnv = process.env):
   if (!resolved.NODE_ENV && resolved.VERCEL_ENV) {
     resolved.NODE_ENV = resolved.VERCEL_ENV === 'production' ? 'production' : 'development';
   }
-  return gatewayConfigSchema.parse(resolved);
+  const config = gatewayConfigSchema.parse(resolved);
+  validateAttachmentStorageConfig(config);
+  // Only the raw flag is read here, as for MAIL_EVENTS below. A download is
+  // staged in the attachment storage: with the flag on and no storage, the
+  // operator would believe the capability is live and the tool would not exist.
+  if (resolved.DOWNLOAD_ATTACHMENTS === 'true' && attachmentStorageSettings(config) === undefined) {
+    throw new Error(
+      'ATTACHMENT_STORAGE_ENDPOINT, ATTACHMENT_STORAGE_BUCKET, ATTACHMENT_STORAGE_ACCESS_KEY_ID and ATTACHMENT_STORAGE_SECRET_ACCESS_KEY are required when DOWNLOAD_ATTACHMENTS is true',
+    );
+  }
+  // Only the raw MAIL_EVENTS value is read here: the feature flags are parsed
+  // where they always were, when the MCP tools are built. With it off,
+  // CRON_SECRET is not read at all.
+  if (resolved.MAIL_EVENTS !== 'true') return config;
+  // The cron route is the only way MCP Events detect mail: with the feature on
+  // and no secret, the deployment would accept subscriptions and never deliver.
+  const cronSecret = resolved.CRON_SECRET;
+  if (cronSecret === undefined || cronSecret.length < CRON_SECRET_MIN_LENGTH) {
+    throw new Error('CRON_SECRET (at least 16 characters) is required when MAIL_EVENTS is true');
+  }
+  return { ...config, CRON_SECRET: cronSecret };
+}
+
+const VALID_S3_BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u;
+const LOCAL_STORAGE_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+export interface AttachmentStorageSettings {
+  endpoint: string;
+  bucket: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}
+
+function validateAttachmentStorageConfig(config: GatewayConfig): void {
+  const required = {
+    ATTACHMENT_STORAGE_ENDPOINT: config.ATTACHMENT_STORAGE_ENDPOINT,
+    ATTACHMENT_STORAGE_BUCKET: config.ATTACHMENT_STORAGE_BUCKET,
+    ATTACHMENT_STORAGE_ACCESS_KEY_ID: config.ATTACHMENT_STORAGE_ACCESS_KEY_ID,
+    ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: config.ATTACHMENT_STORAGE_SECRET_ACCESS_KEY,
+  };
+  const present = Object.entries(required).filter(([, value]) => value !== undefined);
+  if (present.length === 0) return;
+  const missing = Object.entries(required)
+    .filter(([, value]) => value === undefined)
+    .map(([name]) => name);
+  if (missing.length > 0) {
+    throw new Error(`Incomplete attachment storage configuration: missing ${missing.join(', ')}`);
+  }
+  const endpoint = required.ATTACHMENT_STORAGE_ENDPOINT ?? '';
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw new Error('ATTACHMENT_STORAGE_ENDPOINT must be a valid URL');
+  }
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    config.NODE_ENV !== 'production' &&
+    LOCAL_STORAGE_HOSTS.has(parsed.hostname.toLowerCase());
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error(
+      'ATTACHMENT_STORAGE_ENDPOINT must use https:// (http:// is allowed only for localhost outside production)',
+    );
+  }
+  if (
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    throw new Error('ATTACHMENT_STORAGE_ENDPOINT must not include credentials, query or fragment');
+  }
+  const bucket = required.ATTACHMENT_STORAGE_BUCKET ?? '';
+  if (!VALID_S3_BUCKET.test(bucket)) {
+    throw new Error(
+      'ATTACHMENT_STORAGE_BUCKET must be a valid lowercase S3 bucket name (3-63 letters, digits, dots or hyphens)',
+    );
+  }
+}
+
+/**
+ * S3-compatible staging storage for local draft attachment uploads. Optional at
+ * boot: returns undefined when unset, so deployments without object storage
+ * keep working with mailbox-reference attachments alone.
+ */
+export function attachmentStorageSettings(
+  config: GatewayConfig,
+): AttachmentStorageSettings | undefined {
+  if (
+    !config.ATTACHMENT_STORAGE_ENDPOINT ||
+    !config.ATTACHMENT_STORAGE_BUCKET ||
+    !config.ATTACHMENT_STORAGE_ACCESS_KEY_ID ||
+    !config.ATTACHMENT_STORAGE_SECRET_ACCESS_KEY
+  ) {
+    return undefined;
+  }
+  return {
+    endpoint: config.ATTACHMENT_STORAGE_ENDPOINT.replace(/\/+$/u, ''),
+    bucket: config.ATTACHMENT_STORAGE_BUCKET,
+    region: config.ATTACHMENT_STORAGE_REGION,
+    accessKeyId: config.ATTACHMENT_STORAGE_ACCESS_KEY_ID,
+    secretAccessKey: config.ATTACHMENT_STORAGE_SECRET_ACCESS_KEY,
+  };
 }
 
 export interface GoogleOAuthSettings {

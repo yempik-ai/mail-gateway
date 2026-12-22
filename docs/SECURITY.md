@@ -276,17 +276,65 @@ Key rotation is in [OPERATIONS.md](OPERATIONS.md#rotate-secrets).
 - Audit metadata holds identifiers, outcomes and timings only.
 - Email bodies and MIME content are never persisted. Search results never include bodies. Bodies
   are returned only by `get_email`, and are cut at 50,000 characters.
+- Staged local draft attachments ([ADR 0006](ADR/0006-local-draft-attachment-uploads.md)) live only
+  in private S3-compatible object storage under opaque keys (`uploads/<mailboxId>/<uploadId>`), are
+  bound to both the calling MCP client and the target mailbox, enforce their exact declared byte
+  length via SigV4-signed `Content-Length`, expire after 30 minutes, and are never exposed via
+  presigned `GET` URLs. Presigned `PUT` URLs, storage credentials, filenames and file bytes are
+  redacted from logs and omitted from audit metadata.
+- With `DOWNLOAD_ATTACHMENTS=true` ([ADR 0007](ADR/0007-attachment-downloads.md)) a mailbox file
+  reaches the client through a presigned `GET` URL of the same storage. The URL is a credential:
+  any holder can read the file until it expires, 10 minutes after the call, and then the staged
+  copy is deleted. The copy has an opaque key (`downloads/<mailboxId>/<downloadId>`) and is stored
+  as `application/octet-stream`, so a browser saves it and never renders it. The URL, the file
+  name and the MIME type are redacted from logs and omitted from audit metadata. Every call is
+  audited with the client, the mailbox, the message id, the attachment id and the size. The file
+  name and the file content are written by the sender: they are delivered as data, never as
+  instructions, and the gateway does not scan files.
 - Zoho draft content is fetched only while a send is in progress. It is not written to audit
   metadata or application logs.
 - Do not paste tokens, secrets or message content into issues, tickets or logs.
+
+## MCP Events
+
+With `MAIL_EVENTS=true` the gateway makes outbound HTTP requests to URLs chosen by MCP clients
+(callback verification and event delivery). That is a server-side request forgery surface, so all
+of it goes through one client (`apps/mcp-server/src/mail-events/outbound.ts`):
+
+- HTTPS only. URLs with credentials are refused.
+- The host is resolved first, and every address it resolves to must be public. IPv4 must be outside
+  every block of the IANA special-purpose registry, multicast and 240/4. IPv6 is an allowlist:
+  global unicast (`2000::/3`) outside every IANA special-purpose block (such as `2001:db8::/32`,
+  `3fff::/20` and `5f00::/16`). An IPv4-mapped address is checked as the IPv4 address it maps.
+- The socket dials the validated address, while TLS SNI and certificate checks use the hostname,
+  so a DNS answer that changes between the check and the connection is never used.
+- Redirects are never followed. Responses are read up to 64 KiB. One 10-second deadline covers DNS
+  resolution, connection, TLS and the response together.
+
+A subscription is stored only after the callback echoes a signed one-time challenge. Webhook
+secrets are encrypted with the token keyring. Every delivery is signed (Standard Webhooks
+HMAC-SHA256). Authorization is checked again for every POST, after the connection is established
+and right before the body is written, on the database clock: delivery stops at the grant expiry
+(24 hours unless refreshed), on unsubscribe, when the MCP client is disabled, revoked or removed
+from the allowlist, and for events of a mailbox disabled after detection. Database errors of the
+event store are reduced to their SQLSTATE and constraint name before they can reach a log or an
+error report, because the driver's own messages carry query parameters such as subjects and
+senders. The cron route requires
+`Authorization: Bearer <CRON_SECRET>`, compared in constant time. The event payload carries the
+sender and subject, which are written by the sender: they are delivered as data, never as
+instructions. The ledger keeps them 7 days. Audit rows and logs never contain them, nor callback
+URLs or secrets.
 
 ## Feature flags
 
 Capabilities are gated by environment flags. The defaults are safe for received mail.
 
-| Flag                                                                                            | Default | Meaning                                    |
-| ----------------------------------------------------------------------------------------------- | ------- | ------------------------------------------ |
-| `READ_EMAILS`, `SEARCH_EMAILS`, `READ_THREADS`                                                  | `true`  | Reading and searching.                     |
-| `CREATE_DRAFTS`, `CREATE_REPLY_DRAFTS`, `UPDATE_DRAFTS`, `DELETE_GATEWAY_DRAFTS`                | `true`  | Draft lifecycle.                           |
-| `SEND_EMAILS`                                                                                   | `true`  | Exposes `send_draft` and reconcile.        |
-| `DELETE_RECEIVED_MESSAGES`, `MOVE_MESSAGES`, `MODIFY_RECEIVED_MESSAGES`, `DOWNLOAD_ATTACHMENTS` | `false` | Must stay `false`. No code path uses them. |
+| Flag                                                                             | Default | Meaning                                                                   |
+| -------------------------------------------------------------------------------- | ------- | ------------------------------------------------------------------------- |
+| `READ_EMAILS`, `SEARCH_EMAILS`, `READ_THREADS`                                   | `true`  | Reading and searching.                                                    |
+| `CREATE_DRAFTS`, `CREATE_REPLY_DRAFTS`, `UPDATE_DRAFTS`, `DELETE_GATEWAY_DRAFTS` | `true`  | Draft lifecycle.                                                          |
+| `SEND_EMAILS`                                                                    | `true`  | Exposes `send_draft` and reconcile.                                       |
+| `DRAFT_ATTACHMENTS`                                                              | `true`  | Copies mailbox files into drafts (ADR 0005).                              |
+| `MAIL_EVENTS`                                                                    | `false` | MCP Events: `events/*` and the cron route.                                |
+| `DOWNLOAD_ATTACHMENTS`                                                           | `false` | Opt-in. Hands mailbox files to the client through signed URLs (ADR 0007). |
+| `DELETE_RECEIVED_MESSAGES`, `MOVE_MESSAGES`, `MODIFY_RECEIVED_MESSAGES`          | `false` | Must stay `false`. No code path uses them.                                |

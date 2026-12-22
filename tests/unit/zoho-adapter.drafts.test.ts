@@ -413,6 +413,42 @@ describe('Zoho draft updates', () => {
       mailFormat: 'plaintext',
     });
   });
+
+  it.each([
+    [['anna@example.com', 'bo@example.com'], 'anna@example.com,bo@example.com'],
+    [[], undefined],
+  ])('writes the replacing cc %j into the replacement draft', async (cc, ccAddress) => {
+    const { fetchImpl, calls } = createFakeFetch((url, call) => {
+      if (url.pathname.endsWith('/details')) {
+        return jsonResponse(200, {
+          subject: 'Subject',
+          toAddress: 'alice@example.com',
+          ccAddress: 'carol@example.com',
+        });
+      }
+      if (url.pathname.endsWith('/header')) return jsonResponse(200, { headerContent: {} });
+      if (url.pathname.endsWith('/content')) return jsonResponse(200, { content: '<p>Kept</p>' });
+      if (call.method === 'POST') {
+        return jsonResponse(200, { messageId: '17098771', folderId: DRAFTS_FOLDER });
+      }
+      return jsonResponse(200, {});
+    });
+
+    const snapshot = await createAdapter(fetchImpl).updateDraft(`${DRAFTS_FOLDER}:17098769`, {
+      cc,
+    });
+
+    const post = calls.find((call) => call.method === 'POST');
+    expect(post?.body).toMatchObject({ toAddress: 'alice@example.com', content: '<p>Kept</p>' });
+    if (ccAddress === undefined) {
+      expect(post?.body).not.toHaveProperty('ccAddress');
+      expect(snapshot).not.toHaveProperty('cc');
+    } else {
+      expect(post?.body?.ccAddress).toBe(ccAddress);
+      // The result reports the cc the replacement draft carries.
+      expect(snapshot.cc).toEqual(cc);
+    }
+  });
 });
 
 describe('Zoho draft guards', () => {
@@ -424,6 +460,7 @@ describe('Zoho draft guards', () => {
           folderId: DRAFTS_FOLDER,
           fromAddress: EMAIL_ADDRESS,
           toAddress: 'alice@example.com',
+          ccAddress: 'carol@example.com',
           subject: 'Ready to send',
           mailFormat: 'html',
         });
@@ -450,6 +487,8 @@ describe('Zoho draft guards', () => {
     expect(sent?.body).toMatchObject({
       fromAddress: EMAIL_ADDRESS,
       toAddress: 'alice@example.com',
+      // The sent message is a new message: it carries the draft's cc.
+      ccAddress: 'carol@example.com',
       subject: 'Ready to send',
       content: '<p>Ready</p>',
       mailFormat: 'html',

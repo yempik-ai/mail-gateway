@@ -21,6 +21,10 @@ const expectedCodes: GatewayErrorCode[] = [
   'INVALID_QUERY',
   'DUPLICATE_DRAFT',
   'MESSAGE_NOT_FOUND',
+  'ATTACHMENT_NOT_FOUND',
+  'ATTACHMENT_TOO_LARGE',
+  'ATTACHMENT_UPLOAD_EXPIRED',
+  'ATTACHMENT_UPLOAD_INCOMPLETE',
   'THREAD_NOT_FOUND',
   'DRAFT_NOT_FOUND',
   'SEND_STATUS_UNKNOWN',
@@ -47,6 +51,10 @@ describe('GatewayError', () => {
     expect(gatewayErrorRetryable('INVALID_QUERY')).toBe(false);
     expect(gatewayErrorRetryable('PROVIDER_REJECTED')).toBe(false);
     expect(gatewayErrorHttpStatus('PROVIDER_REJECTED')).toBe(502);
+    expect(gatewayErrorHttpStatus('ATTACHMENT_UPLOAD_EXPIRED')).toBe(410);
+    expect(gatewayErrorRetryable('ATTACHMENT_UPLOAD_EXPIRED')).toBe(false);
+    expect(gatewayErrorHttpStatus('ATTACHMENT_UPLOAD_INCOMPLETE')).toBe(409);
+    expect(gatewayErrorRetryable('ATTACHMENT_UPLOAD_INCOMPLETE')).toBe(false);
     expect(gatewayErrorRetryable('BATCH_TIME_BUDGET_EXCEEDED')).toBe(true);
   });
 

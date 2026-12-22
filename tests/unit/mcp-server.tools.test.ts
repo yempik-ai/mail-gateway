@@ -9,6 +9,7 @@ import { createMcpServer } from '../../apps/mcp-server/src/tools.js';
 const AUTH = {
   mcpClientId: 'test-client',
   correlationId: '8b4d1f92-0c3a-4c1d-9f56-2b7a1c8e4d33',
+  method: 'bearer' as const,
 };
 
 const database = {} as Database;
@@ -90,6 +91,8 @@ describe('MCP autonomous delivery tool registration', () => {
     expect(names).not.toContain('send_draft');
     expect(names).not.toContain('reconcile_draft_send');
     expect(tools).toHaveLength(14);
+    // No remaining description may promise a send the deployment cannot do.
+    for (const tool of tools) expect(tool.description).not.toContain('send_draft');
   });
 });
 
@@ -139,8 +142,12 @@ describe('get_gateway_health', () => {
 
 describe('draft body inputs', () => {
   type JsonSchema = {
-    properties?: Record<string, { type?: string; description?: string; items?: JsonSchema }>;
+    properties?: Record<
+      string,
+      { type?: string; description?: string; items?: JsonSchema; maxItems?: number }
+    >;
     required?: string[];
+    type?: string;
   };
 
   async function draftToolSchemas() {
@@ -179,6 +186,39 @@ describe('draft body inputs', () => {
       expect(schema?.required ?? []).not.toContain('includeSignature');
     }
     expect(outreach?.properties?.drafts?.items?.properties?.includeSignature).toBeUndefined();
+  });
+
+  it('offers an optional cc list of up to 10 addresses on outreach entries and updates only', async () => {
+    const { outreach, reply, update } = await draftToolSchemas();
+
+    for (const schema of [outreach?.properties?.drafts?.items, update]) {
+      expect(schema?.properties?.cc).toMatchObject({
+        type: 'array',
+        maxItems: 10,
+        items: { type: 'string' },
+      });
+      expect(schema?.required ?? []).not.toContain('cc');
+      expect(schema?.properties?.cc?.description).toContain('no bcc');
+    }
+    expect(update?.properties?.cc?.description).toContain('[] removes');
+    // Reply recipients come from replyMode; cc is set afterwards with update_outreach_draft.
+    expect(reply?.properties?.cc).toBeUndefined();
+  });
+
+  it('refuses a cc list that is not an array of at most 10 addresses before any work', async () => {
+    const client = await connect(FEATURE_FLAG_DEFAULTS);
+    for (const cc of [
+      'a@example.com',
+      Array.from({ length: 11 }, (_v, i) => `c${i}@example.com`),
+    ]) {
+      const result = await client.callTool({
+        name: 'update_outreach_draft',
+        arguments: { internalDraftId: 'draft-1', cc },
+      });
+      expect(result.isError).toBe(true);
+      const [content] = result.content as [{ type: 'text'; text: string }];
+      expect(content.text).toMatch(/Input validation error.* at cc/);
+    }
   });
 });
 

@@ -1,6 +1,7 @@
 // Idempotency keys and the claim that makes a key the caller's.
 
 import { createHash } from 'node:crypto';
+import { isUploadedAttachmentReference } from '@yempik/core';
 import { rawDraftBody } from './compose.js';
 import { CONTENT_HASH_LENGTH } from './constants.js';
 import { isLiveDraft, normalizeRecipient } from './records.js';
@@ -20,9 +21,40 @@ export function contentHash(body: string): string {
   return createHash('sha256').update(body, 'utf8').digest('hex').slice(0, CONTENT_HASH_LENGTH);
 }
 
-/** Reply key: mailbox + source message + reply mode + content hash. */
+/**
+ * Reply key: mailbox + source message + reply mode + content hash. A reply
+ * without files keeps the original hash input, so existing keys still match.
+ * A reply with files hashes a versioned JSON document instead: no body text
+ * can produce the same input as a body plus file references.
+ */
 export function replyIdempotencyKey(input: CreateReplyDraftInput): string {
-  const hash = contentHash(`${input.fromAddress ?? ''}\0${rawDraftBody(input)}`);
+  const files = input.attachments ?? [];
+  const hasUploads = files.some(isUploadedAttachmentReference);
+  const hash = contentHash(
+    files.length === 0
+      ? `${input.fromAddress ?? ''}\0${rawDraftBody(input)}`
+      : hasUploads
+        ? JSON.stringify({
+            v: 3,
+            from: input.fromAddress ?? '',
+            body: rawDraftBody(input),
+            files: files.map((file) =>
+              isUploadedAttachmentReference(file)
+                ? ['upload', file.uploadId]
+                : ['message', file.messageId, file.attachmentId],
+            ),
+          })
+        : JSON.stringify({
+            v: 2,
+            from: input.fromAddress ?? '',
+            body: rawDraftBody(input),
+            files: files.map((file) =>
+              isUploadedAttachmentReference(file)
+                ? [file.uploadId]
+                : [file.messageId, file.attachmentId],
+            ),
+          }),
+  );
   return `${input.mailboxId}:${input.sourceMessageId}:${input.replyMode}:${hash}`;
 }
 

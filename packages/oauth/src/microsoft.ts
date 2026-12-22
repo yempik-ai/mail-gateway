@@ -1,3 +1,10 @@
+import {
+  bookkeepingWithinDeadline,
+  tokenRequestFailure,
+  tokenRequestSignal,
+  withinDeadline,
+  type AccessTokenOptions,
+} from './token-request.js';
 import { GatewayError } from '@yempik/core';
 import { decryptToken, encryptToken, type TokenKeyring } from '@yempik/security';
 import { createOAuthState, DEFAULT_STATE_TTL_MS, verifyOAuthState } from './state.js';
@@ -52,7 +59,11 @@ export interface MicrosoftOAuthService {
     params: MicrosoftCallbackParams,
     correlationId: string,
   ): Promise<MicrosoftConnectionResult>;
-  getAccessToken(mailboxId: string, correlationId: string): Promise<MicrosoftAccessToken>;
+  getAccessToken(
+    mailboxId: string,
+    correlationId: string,
+    options?: AccessTokenOptions,
+  ): Promise<MicrosoftAccessToken>;
 }
 
 /**
@@ -176,6 +187,7 @@ export function createMicrosoftOAuthService(
     tokenEndpoint: string,
     body: URLSearchParams,
     correlationId: string,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     let response: Response;
     try {
@@ -183,13 +195,10 @@ export function createMicrosoftOAuthService(
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
+        ...tokenRequestSignal(signal),
       });
     } catch (error) {
-      throw new GatewayError('PROVIDER_UNAVAILABLE', 'Microsoft token endpoint is unreachable', {
-        retryable: true,
-        correlationId,
-        cause: error,
-      });
+      throw tokenRequestFailure('Microsoft', error, correlationId, signal !== undefined);
     }
     const payload = await readJson(response);
     if (!response.ok) {
@@ -336,12 +345,20 @@ export function createMicrosoftOAuthService(
       return { mailboxId: mailbox.id, emailAddress: actualAddress, scopes: grantedScopes };
     },
 
-    async getAccessToken(mailboxId, correlationId) {
-      const mailbox = await requireMicrosoftMailbox(mailboxId, correlationId);
-      const encrypted = await store.getActiveRefreshToken(
-        mailbox.id,
-        'microsoft',
-        MICROSOFT_REFRESH_TOKEN_KIND,
+    async getAccessToken(mailboxId, correlationId, options) {
+      // Under a deadline (the cron path) no store call may outlast it.
+      const signal = options?.signal;
+      const mailbox = await withinDeadline(
+        requireMicrosoftMailbox(mailboxId, correlationId),
+        signal,
+        'Microsoft',
+        correlationId,
+      );
+      const encrypted = await withinDeadline(
+        store.getActiveRefreshToken(mailbox.id, 'microsoft', MICROSOFT_REFRESH_TOKEN_KIND),
+        signal,
+        'Microsoft',
+        correlationId,
       );
       if (!encrypted) {
         throw new GatewayError('AUTH_REQUIRED', `Mailbox ${mailboxId} is not connected`, {
@@ -350,6 +367,7 @@ export function createMicrosoftOAuthService(
         });
       }
 
+      const currentRefreshToken = decryptToken(encrypted, keyring);
       let tokenPayload: Record<string, unknown>;
       try {
         // No `scope` on purpose. A refresh may only narrow the consented set,
@@ -367,15 +385,21 @@ export function createMicrosoftOAuthService(
           mailboxEndpoints(mailbox).token,
           new URLSearchParams({
             grant_type: 'refresh_token',
-            refresh_token: decryptToken(encrypted, keyring),
+            refresh_token: currentRefreshToken,
             client_id: clientId,
             client_secret: clientSecret,
           }),
           correlationId,
+          signal,
         );
       } catch (error) {
         if (error instanceof GatewayError && error.code === 'TOKEN_REVOKED') {
-          await store.markConnectionRevoked(mailbox.id, 'microsoft');
+          await withinDeadline(
+            store.markConnectionRevoked(mailbox.id, 'microsoft'),
+            signal,
+            'Microsoft',
+            correlationId,
+          );
         }
         throw error;
       }
@@ -391,7 +415,32 @@ export function createMicrosoftOAuthService(
         typeof tokenPayload.expires_in === 'number' && tokenPayload.expires_in > 0
           ? tokenPayload.expires_in
           : 3600;
-      await store.markTokenRefreshed(mailbox.id);
+      // Microsoft Entra ID resets the 90-day inactivity window only on the
+      // replacement refresh_token returned by the token endpoint; reusing the
+      // original token expires at 90 days (AADSTS700082) even under daily use.
+      const returnedRefreshToken = tokenPayload.refresh_token;
+      const rotatedRefreshToken =
+        typeof returnedRefreshToken === 'string' &&
+        returnedRefreshToken.length > 0 &&
+        returnedRefreshToken !== currentRefreshToken
+          ? {
+              provider: 'microsoft' as const,
+              tokenKind: MICROSOFT_REFRESH_TOKEN_KIND,
+              encryptedRefreshToken: encryptToken(returnedRefreshToken, keyring),
+            }
+          : undefined;
+      const refreshOptions = {
+        ...(signal === undefined ? {} : { bounded: true }),
+        ...(rotatedRefreshToken === undefined ? {} : { rotatedRefreshToken }),
+      };
+      await bookkeepingWithinDeadline(
+        Object.keys(refreshOptions).length === 0
+          ? store.markTokenRefreshed(mailbox.id)
+          : store.markTokenRefreshed(mailbox.id, refreshOptions),
+        signal,
+        'Microsoft',
+        correlationId,
+      );
       return { accessToken, expiresAt: new Date(Date.now() + expiresInSeconds * 1000) };
     },
   };

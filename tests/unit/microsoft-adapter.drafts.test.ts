@@ -422,7 +422,7 @@ describe('Microsoft draft mutation guards', () => {
     const { fetchImpl, calls } = createFakeFetch((url, init) => {
       expect(url.pathname).toBe('/v1.0/me/messages/received-message');
       expect(url.searchParams.get('$select')).toBe(
-        'id,subject,isDraft,conversationId,internetMessageId,webLink,from,toRecipients',
+        'id,subject,isDraft,conversationId,internetMessageId,webLink,from,toRecipients,ccRecipients',
       );
       expect(init?.method).toBe('GET');
       return jsonResponse(200, draftFixture({ id: 'received-message', isDraft: false }));
@@ -466,12 +466,40 @@ describe('Microsoft draft mutation guards', () => {
     expect(snapshot.subject).toBe('Updated subject');
   });
 
+  it.each([
+    [
+      ['anna@example.com', 'bo@example.com'],
+      ['anna@example.com', 'bo@example.com'],
+    ],
+    [[], undefined],
+  ])('replaces the cc with %j through ccRecipients and reports it', async (cc, reported) => {
+    const { fetchImpl, calls } = createFakeFetch((_url, init) => {
+      if (init?.method !== 'PATCH') {
+        return jsonResponse(200, {
+          ...draftFixture({ id: 'draft-cc' }),
+          ccRecipients: [recipient('old@example.com')],
+        });
+      }
+      return jsonResponse(200, {
+        id: 'draft-cc',
+        ccRecipients: cc.map((address) => recipient(address)),
+      });
+    });
+
+    const snapshot = await createAdapter(fetchImpl).updateDraft('draft-cc', { cc });
+
+    expect(bodyOf(calls[1]!)).toEqual({
+      ccRecipients: cc.map((address) => recipient(address)),
+    });
+    expect(snapshot.cc).toEqual(reported);
+  });
+
   it('replaces only the reply-body container and keeps the Graph quote byte for byte', async () => {
     const { fetchImpl, calls } = createFakeFetch((url, init) => {
       if (calls.length === 1) {
         expect(init?.method).toBe('GET');
         expect(url.searchParams.get('$select')).toBe(
-          'id,subject,isDraft,conversationId,internetMessageId,webLink,from,toRecipients,body',
+          'id,subject,isDraft,conversationId,internetMessageId,webLink,from,toRecipients,ccRecipients,body',
         );
         return jsonResponse(
           200,

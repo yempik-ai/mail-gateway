@@ -51,6 +51,7 @@ Yempik Mail Gateway (`mail-gateway`) is an open-source Model Context Protocol (M
 | **Outreach-aware**                 | Campaigns, prospect-to-mailbox stickiness across follow-up steps, round-robin routing across mailboxes, and reply correlation with an explicit confidence score.                                                                                                   |
 | **Received mail stays read-only**  | The gateway cannot forward, move, archive or delete messages it did not create. Security tests fail the build if code reaches those provider endpoints.                                                                                                            |
 | **Operable by a small team**       | Admin dashboard, per-mailbox enable/disable, global kill switch, migrations from the browser, structured logs with secret redaction, persistent audit trail, health checks.                                                                                        |
+| **Wake agents when mail arrives**  | Optional MCP Events (`MAIL_EVENTS`): ChatGPT and other clients subscribe to `email.received` and get a signed webhook, within about 30 minutes, when mail reaches the Inbox of any connected mailbox.                                                              |
 | **Works where your agents live**   | OAuth 2.0 with PKCE for Claude and ChatGPT connectors, HTTP Basic for scripts and servers.                                                                                                                                                                         |
 
 **Drafting does not imply human approval.** In version 0.1.0, `SEND_EMAILS` defaults to `true`: an agent can create a draft and send it. To have a person review and send every message, set `SEND_EMAILS=false` and send the drafts from the provider's mail client. A `sent` result means the provider accepted the message, not that it reached the inbox.
@@ -77,9 +78,10 @@ The gateway is a TypeScript monorepo: one MCP server, one adapter package per pr
 | Read     | `search_emails`, `get_email`, `get_email_thread`, `list_outreach_replies`                                                                    |
 | Draft    | `create_outreach_drafts`, `create_reply_draft`, `update_outreach_draft`, `adopt_external_drafts`, `list_campaign_drafts`, `get_draft_status` |
 | Clean up | `delete_outreach_draft`, `delete_outreach_drafts`                                                                                            |
+| Files    | `prepare_attachment_upload`, `prepare_attachment_download` (both optional, see [Attachments](docs/MCP_TOOLS.md#attachments))                 |
 | Deliver  | `send_draft`, `reconcile_draft_send`                                                                                                         |
 
-Inputs, outputs and every error code are in the [MCP tools reference](docs/MCP_TOOLS.md).
+Inputs, outputs and every error code are in the [MCP tools reference](docs/MCP_TOOLS.md). With `MAIL_EVENTS=true` the server also publishes the `email.received` event ([Events](docs/MCP_TOOLS.md#events)).
 
 ### Who it is for
 
@@ -115,6 +117,8 @@ Set `PUBLIC_BASE_URL` to the exact origin you open in the browser, and use an ad
 
 For production on Vercel and Neon, environment variables, migrations, signatures, the kill switch and rollback, read [Operations](docs/OPERATIONS.md).
 
+The shipped `vercel.json` schedules a cron job every 30 minutes for [MCP Events](docs/MCP_TOOLS.md#events). Vercel accepts a cron that runs more often than once a day only on the Pro plan, so on the Hobby plan the deployment fails even with `MAIL_EVENTS=false`. On Hobby, delete the `crons` entry from `vercel.json` before you deploy (and leave `MAIL_EVENTS` off). See [Operations](docs/OPERATIONS.md#deploy-on-vercel-and-neon).
+
 ### Connect your AI client
 
 - **Claude** (claude.ai, Claude Desktop, Claude Code): add a custom connector with the URL `https://<your-host>/mcp`. Claude registers itself through OAuth. Your browser opens a consent page: sign in with the admin password and press **Approve**.
@@ -135,15 +139,27 @@ No. Message bodies are fetched on demand and returned to the client. The databas
 **Which AI clients work with it?**
 Any client that speaks MCP over Streamable HTTP. It is tested with Claude and ChatGPT connectors, which use OAuth 2.0 with PKCE.
 
+**Can my AI agent be woken when an email arrives?**
+Yes, with `MAIL_EVENTS=true`. The gateway implements MCP Events: a client such as a ChatGPT Work chat or dot subscribes to `email.received`, optionally for some mailboxes only, and receives a signed webhook for each new Inbox message, with the sender and subject but no body. A cron job checks every connected mailbox every 30 minutes, so an event arrives within about 30 minutes. Mail sent from the mailbox's own addresses never wakes the agent. See [Events](docs/MCP_TOOLS.md#events) and [Operations](docs/OPERATIONS.md#mcp-events-emailreceived).
+
+**My AI client says it cannot send email. What is wrong?**
+The client is most likely using a tool list it saved before `send_draft` existed. ChatGPT and other clients store the tool list when you add the connector and do not reload it on their own. Refresh the connector (or remove it and add it again), then ask again. `list_mailboxes` shows `canSend` for each mailbox, so you can confirm that the gateway itself is ready to send.
+
 **Can I self-host it?**
 Yes, that is the only way it runs. Vercel with Neon is the reference deployment; any Node.js 22 host with PostgreSQL works.
 
-**What about attachments?**
-Reading attachment metadata works today. Reading and sending attachments is on the roadmap.
+**Can my agent attach files?**
+Yes. For files already in the mailbox, `get_email` lists a message's files, and `create_reply_draft` or `update_outreach_draft` attaches them by id, up to 25 MB per draft; the gateway copies the bytes from the provider to the provider. For local files, configure an S3-compatible bucket: `prepare_attachment_upload` returns a signed URL, the agent uploads the file there and attaches it by `uploadId`. In both cases file bytes never pass through MCP or the model. See [Attachments](docs/MCP_TOOLS.md#attachments).
+
+**Can my agent download an attachment?**
+Yes, when you turn it on. With `DOWNLOAD_ATTACHMENTS=true` and the same bucket, `prepare_attachment_download` returns a signed URL valid for 10 minutes and the agent saves the file from it; file bytes never pass through MCP or the model. It is off by default, because file bytes then leave the mail system. See [Download a file](docs/MCP_TOOLS.md#download-a-file).
+
+**Can my agent put people in copy (cc)?**
+Yes, up to 10 cc addresses per draft: `create_outreach_drafts` takes an optional `cc` list on each entry, and `update_outreach_draft` replaces it (`[]` removes it; leaving it out keeps the current cc). A draft still has exactly one `to`, which stays its identity for deduplication, routing, limits and reply matching; for a reply, create it with `create_reply_draft` and then set cc with `update_outreach_draft`. There is no bcc; see the [MCP tools reference](docs/MCP_TOOLS.md).
 
 ### Roadmap
 
-- Attachments: read extracted text, download through signed links, attach received files to drafts.
+- Attachments: read extracted text.
 - Reply notifications pushed by the providers instead of polling.
 - Conditional follow-up steps for prospects who did not reply.
 - Scheduled sending inside the recipient's working hours.

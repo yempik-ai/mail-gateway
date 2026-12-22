@@ -43,6 +43,21 @@ export interface NormalizedEmailAddress {
   address: string;
 }
 
+/**
+ * A file attached to a message, as `get_email` lists it. `attachmentId` is
+ * opaque and only valid together with the message id, in the same mailbox:
+ * the pair is what a draft tool accepts to attach the same file again.
+ */
+export interface NormalizedAttachment {
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  /** Size in bytes, when the provider reports it. */
+  size?: number;
+  /** True for a part referenced from the HTML body (an embedded image), not a file. */
+  inline: boolean;
+}
+
 export interface NormalizedEmail {
   mailboxId: string;
   provider: MailboxProvider;
@@ -63,6 +78,8 @@ export interface NormalizedEmail {
   isRead: boolean;
   isDraft: boolean;
   hasAttachments: boolean;
+  /** The message's files. Present only on a body read (`includeBody`); never on summaries. */
+  attachments?: NormalizedAttachment[];
   folderIds: string[];
   labelIds: string[];
   inReplyTo?: string;

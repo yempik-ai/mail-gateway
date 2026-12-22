@@ -62,6 +62,7 @@ function messageFixture(options: {
           ],
         },
         {
+          partId: '1',
           mimeType: 'application/pdf',
           filename: 'proposal.pdf',
           body: { attachmentId: 'opaque-attachment-id', size: 1234 },
@@ -164,6 +165,15 @@ describe('Gmail message normalization', () => {
       isRead: false,
       isDraft: false,
       hasAttachments: true,
+      attachments: [
+        {
+          attachmentId: '1',
+          filename: 'proposal.pdf',
+          mimeType: 'application/pdf',
+          size: 1234,
+          inline: false,
+        },
+      ],
       folderIds: ['INBOX', 'UNREAD', 'IMPORTANT'],
       labelIds: ['INBOX', 'UNREAD', 'IMPORTANT'],
       inReplyTo: '<original@example.com>',

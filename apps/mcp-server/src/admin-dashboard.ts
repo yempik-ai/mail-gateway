@@ -119,10 +119,17 @@ function cell(value: string | number | null | undefined): string {
   return value === null || value === undefined ? '·' : escapeHtml(String(value));
 }
 
+/** Minute-precision UTC time, for example `2026-11-26 19:18 UTC`. */
 function displayTimestamp(value: Date | string | null): string {
   if (!value) return 'never';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
+  if (Number.isNaN(date.getTime())) return String(value);
+  return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+}
+
+/** Escaped lines stacked in one cell, so wide values do not widen the table. */
+function stackedCell(lines: readonly string[]): string {
+  return lines.map(escapeHtml).join('<br>');
 }
 
 function renderMailboxRow(mailbox: MailboxRow): string {
@@ -131,35 +138,40 @@ function renderMailboxRow(mailbox: MailboxRow): string {
   const encodedMailboxId = encodeURIComponent(mailbox.id);
   const toggleAction = mailbox.enabled ? 'disable' : 'enable';
   const toggleLabel = mailbox.enabled ? 'Disable' : 'Enable';
-  const identityCapacity = mailboxIdentities(mailbox.email_address, mailbox.aliases)
-    .map((identity) => {
+  const identityCapacity = mailboxIdentities(mailbox.email_address, mailbox.aliases).map(
+    (identity) => {
       const limit = mailbox.daily_send_limits_by_identity[identity] ?? mailbox.daily_send_limit;
       const sent = mailbox.messages_sent_by_identity[identity] ?? 0;
       return `${identity}: ${Math.max(limit - sent, 0)}/${limit}`;
-    })
-    .join(' · ');
+    },
+  );
+  const lastActivity = [
+    `read ${displayTimestamp(mailbox.last_successful_read_at)}`,
+    `draft ${displayTimestamp(mailbox.last_successful_draft_at)}`,
+    `send ${displayTimestamp(mailbox.last_successful_send_at)}`,
+  ];
 
   return [
     '<tr>',
     `<td><code>${escapeHtml(mailbox.id)}</code></td>`,
+    // Actions come second so Connect stays visible however wide the table is.
+    '<td><div class="actions">',
+    `<a href="/oauth/${providerPath}/start?mailboxId=${escapeHtml(encodedMailboxId)}">${connectionAction}</a>`,
+    `<form method="post" action="/admin/mailboxes/${escapeHtml(encodedMailboxId)}/${toggleAction}">`,
+    `<button type="submit">${toggleLabel}</button>`,
+    '</form>',
+    renderMailboxEditor(mailbox),
+    '</div></td>',
     `<td>${escapeHtml(mailbox.provider)}</td>`,
     `<td>${escapeHtml(mailbox.email_address)}</td>`,
     `<td><span class="status">${escapeHtml(mailbox.connection_status)}</span></td>`,
     `<td>${mailbox.enabled ? 'Yes' : 'No'}</td>`,
     `<td>${cell(mailbox.remaining_daily_capacity)}</td>`,
     `<td>${cell(mailbox.remaining_daily_send_capacity)}</td>`,
-    `<td>${cell(identityCapacity)}</td>`,
-    `<td>${cell(displayTimestamp(mailbox.last_successful_read_at))}</td>`,
-    `<td>${cell(displayTimestamp(mailbox.last_successful_draft_at))}</td>`,
-    `<td>${cell(displayTimestamp(mailbox.last_successful_send_at))}</td>`,
+    `<td>${stackedCell(identityCapacity)}</td>`,
+    `<td>${stackedCell(lastActivity)}</td>`,
     `<td>${cell(mailbox.last_error_code)}</td>`,
-    '<td class="actions">',
-    `<a href="/oauth/${providerPath}/start?mailboxId=${escapeHtml(encodedMailboxId)}">${connectionAction}</a>`,
-    `<form method="post" action="/admin/mailboxes/${escapeHtml(encodedMailboxId)}/${toggleAction}">`,
-    `<button type="submit">${toggleLabel}</button>`,
-    '</form>',
-    renderMailboxEditor(mailbox),
-    '</td></tr>',
+    '</tr>',
   ].join('');
 }
 
@@ -213,7 +225,7 @@ function renderSignatureRows(
         // Escaped, never rendered: the dashboard must not execute stored HTML.
         `<label>Signature (HTML) <textarea name="signatureHtml" rows="4">${signature?.signatureHtml ? escapeHtml(signature.signatureHtml) : ''}</textarea></label>`,
         '<button type="submit">Save signature</button></form></td>',
-        `<td class="actions">${importForm}${applyAllForm}</td>`,
+        `<td><div class="actions">${importForm}${applyAllForm}</div></td>`,
         '</tr>',
       ].join('');
     })
@@ -320,9 +332,9 @@ function renderDashboard(
     ':root{color-scheme:light;font-family:system-ui,sans-serif;color:#172033;background:#f5f7fa}',
     'body{max-width:96rem;margin:0 auto;padding:2rem}h1,h2{line-height:1.2}',
     'section{background:#fff;border:1px solid #dce2ea;border-radius:.6rem;padding:1rem;margin:1rem 0;overflow:auto}',
-    'table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{border-bottom:1px solid #e5e9ef;padding:.55rem;text-align:left;white-space:nowrap}',
-    'th{background:#f8fafc}form{display:inline}button,a{font:inherit}button{cursor:pointer;padding:.35rem .65rem}',
-    '.actions{display:flex;gap:.7rem;align-items:center}.on{color:#a11919}.off{color:#176b3a}.status{font-weight:600}',
+    'table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{border-bottom:1px solid #e5e9ef;padding:.55rem;text-align:left;vertical-align:top;white-space:nowrap}',
+    'th{background:#f8fafc;white-space:normal}form{display:inline}button,a{font:inherit}button{cursor:pointer;padding:.35rem .65rem}',
+    '.actions{display:flex;gap:.7rem;align-items:flex-start}.on{color:#a11919}.off{color:#176b3a}.status{font-weight:600}',
     '.signature-form{display:flex;flex-direction:column;gap:.35rem}.signature-form textarea{min-width:28rem;font-family:ui-monospace,monospace}',
     '.warning{background:#fff6e5;border:1px solid #f0c36d;border-radius:.4rem;padding:.6rem .8rem;color:#6b4500}',
     'form.mailbox-form{display:grid;gap:.45rem;max-width:34rem;white-space:normal;margin:.5rem 0}',
@@ -338,9 +350,9 @@ function renderDashboard(
     `<button type="submit">${killLabel}</button></form></section>`,
     renderMigrationSection(migrationStatus),
     '<section><h2>Mailboxes</h2><table><thead><tr>',
-    '<th>ID</th><th>Provider</th><th>Address</th><th>Connection</th><th>Enabled</th>',
-    '<th>Drafts left today</th><th>Sends left today</th><th>Sends left per identity</th><th>Last read</th><th>Last draft</th><th>Last send</th>',
-    '<th>Last error</th><th>Actions</th>',
+    '<th>ID</th><th>Actions</th><th>Provider</th><th>Address</th><th>Connection</th><th>Enabled</th>',
+    '<th>Drafts left today</th><th>Sends left today</th><th>Sends left per identity</th><th>Last activity</th>',
+    '<th>Last error</th>',
     `</tr></thead><tbody>${mailboxBody}</tbody></table>`,
     renderAddMailboxForm(),
     '</section>',

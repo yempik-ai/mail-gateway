@@ -11,7 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -b tsconfig.json --pretty false",
     "lint": "eslint src",
-    "test": "vitest run --root ../.. tests/unit/zoho-adapter.query.test.ts tests/unit/zoho-adapter.normalize.test.ts tests/unit/zoho-adapter.drafts.test.ts"
+    "test": "vitest run --root ../.. tests/unit/zoho-adapter.query.test.ts tests/unit/zoho-adapter.normalize.test.ts tests/unit/zoho-adapter.drafts.test.ts tests/unit/zoho-adapter.attachments.test.ts tests/unit/inbox-changes.test.ts"
   },
   "dependencies": {
     "@yempik/core": "workspace:*"

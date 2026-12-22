@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  attachmentStorageSettings,
   isAllowlistedMcpOAuthRedirect,
   loadGatewayConfig,
   mailboxSeedConfigSchema,
@@ -123,6 +124,56 @@ describe('configuration validation', () => {
     ).toBeUndefined();
   });
 
+  it('does not parse feature flags while loading the configuration, as before', () => {
+    // Flag errors surface where they always did (when tools are built), never here.
+    expect(() =>
+      loadGatewayConfig({
+        ...validEnvironment,
+        MOVE_MESSAGES: 'true',
+        READ_EMAILS: 'maybe',
+      }),
+    ).not.toThrow();
+  });
+
+  it('refuses DOWNLOAD_ATTACHMENTS without the storage that stages the files', () => {
+    expect(() => loadGatewayConfig({ ...validEnvironment, DOWNLOAD_ATTACHMENTS: 'true' })).toThrow(
+      /ATTACHMENT_STORAGE_ENDPOINT.*required when DOWNLOAD_ATTACHMENTS is true/,
+    );
+    expect(() =>
+      loadGatewayConfig({
+        ...validEnvironment,
+        DOWNLOAD_ATTACHMENTS: 'true',
+        ATTACHMENT_STORAGE_ENDPOINT: 'https://account123.r2.cloudflarestorage.com',
+        ATTACHMENT_STORAGE_BUCKET: 'yempik-mail-attachments',
+        ATTACHMENT_STORAGE_ACCESS_KEY_ID: 'r2-access-key',
+        ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: 'r2-secret-key',
+      }),
+    ).not.toThrow();
+  });
+
+  it('ignores CRON_SECRET entirely while MAIL_EVENTS is off, as main does', () => {
+    expect(
+      loadGatewayConfig({ ...validEnvironment, CRON_SECRET: 'short' }).CRON_SECRET,
+    ).toBeUndefined();
+    expect(() =>
+      loadGatewayConfig({ ...validEnvironment, MAIL_EVENTS: 'true', CRON_SECRET: 'short' }),
+    ).toThrow(/CRON_SECRET/);
+  });
+
+  it('requires CRON_SECRET only when MAIL_EVENTS is on', () => {
+    expect(loadGatewayConfig(validEnvironment).CRON_SECRET).toBeUndefined();
+    expect(() => loadGatewayConfig({ ...validEnvironment, MAIL_EVENTS: 'true' })).toThrow(
+      /CRON_SECRET/,
+    );
+    expect(
+      loadGatewayConfig({
+        ...validEnvironment,
+        MAIL_EVENTS: 'true',
+        CRON_SECRET: 'cron-secret-0123456789',
+      }).CRON_SECRET,
+    ).toBe('cron-secret-0123456789');
+  });
+
   it('defaults the quote time zone to UTC and rejects unknown zones', () => {
     expect(loadGatewayConfig(validEnvironment).GATEWAY_TIME_ZONE).toBe('UTC');
     expect(
@@ -171,5 +222,76 @@ describe('configuration validation', () => {
       }).MAILBOXES_FILE,
     ).toBeUndefined();
     expect(() => mailboxSeedConfigSchema.parse({})).toThrow();
+  });
+
+  it('keeps attachment storage optional when unset and validates partial or unsafe settings', () => {
+    expect(attachmentStorageSettings(loadGatewayConfig(validEnvironment))).toBeUndefined();
+
+    const r2 = loadGatewayConfig({
+      ...validEnvironment,
+      ATTACHMENT_STORAGE_ENDPOINT: 'https://account123.r2.cloudflarestorage.com/',
+      ATTACHMENT_STORAGE_BUCKET: 'yempik-mail-attachments',
+      ATTACHMENT_STORAGE_ACCESS_KEY_ID: 'r2-access-key',
+      ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: 'r2-secret-key',
+    });
+    expect(attachmentStorageSettings(r2)).toEqual({
+      endpoint: 'https://account123.r2.cloudflarestorage.com',
+      bucket: 'yempik-mail-attachments',
+      region: 'auto',
+      accessKeyId: 'r2-access-key',
+      secretAccessKey: 'r2-secret-key',
+    });
+
+    // Partial configuration fails fast naming the missing variables.
+    expect(() =>
+      loadGatewayConfig({
+        ...validEnvironment,
+        ATTACHMENT_STORAGE_ENDPOINT: 'https://account123.r2.cloudflarestorage.com',
+      }),
+    ).toThrow(/ATTACHMENT_STORAGE_BUCKET/);
+
+    // Plain HTTP is allowed only for localhost outside production.
+    expect(
+      attachmentStorageSettings(
+        loadGatewayConfig({
+          ...validEnvironment,
+          NODE_ENV: 'development',
+          ATTACHMENT_STORAGE_ENDPOINT: 'http://localhost:9000',
+          ATTACHMENT_STORAGE_BUCKET: 'local-bucket',
+          ATTACHMENT_STORAGE_ACCESS_KEY_ID: 'minio',
+          ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: 'miniosecret',
+        }),
+      )?.endpoint,
+    ).toBe('http://localhost:9000');
+    expect(() =>
+      loadGatewayConfig({
+        ...validEnvironment,
+        NODE_ENV: 'production',
+        ATTACHMENT_STORAGE_ENDPOINT: 'http://localhost:9000',
+        ATTACHMENT_STORAGE_BUCKET: 'local-bucket',
+        ATTACHMENT_STORAGE_ACCESS_KEY_ID: 'minio',
+        ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: 'miniosecret',
+      }),
+    ).toThrow(/https:\/\//);
+
+    // Invalid bucket name or embedded credentials are rejected.
+    expect(() =>
+      loadGatewayConfig({
+        ...validEnvironment,
+        ATTACHMENT_STORAGE_ENDPOINT: 'https://account123.r2.cloudflarestorage.com',
+        ATTACHMENT_STORAGE_BUCKET: 'Bad_Bucket',
+        ATTACHMENT_STORAGE_ACCESS_KEY_ID: 'k',
+        ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: 's',
+      }),
+    ).toThrow(/ATTACHMENT_STORAGE_BUCKET/);
+    expect(() =>
+      loadGatewayConfig({
+        ...validEnvironment,
+        ATTACHMENT_STORAGE_ENDPOINT: 'https://user:pass@account123.r2.cloudflarestorage.com',
+        ATTACHMENT_STORAGE_BUCKET: 'valid-bucket',
+        ATTACHMENT_STORAGE_ACCESS_KEY_ID: 'k',
+        ATTACHMENT_STORAGE_SECRET_ACCESS_KEY: 's',
+      }),
+    ).toThrow(/credentials/);
   });
 });

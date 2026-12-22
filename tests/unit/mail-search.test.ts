@@ -428,6 +428,39 @@ describe('single mailbox reads', () => {
     ]);
   });
 
+  it('passes the event id form to the adapter only when the caller names it', async () => {
+    const seen: unknown[] = [];
+    const base = createAdapter('a', { items: [message], thread });
+    const recording: MailProviderAdapter = {
+      ...base,
+      getEmail: (messageId, options) => {
+        seen.push(options);
+        return base.getEmail(messageId, options);
+      },
+      getThread: (threadId, options) => {
+        seen.push(options);
+        return base.getThread(threadId, options);
+      },
+    };
+    const mail = createMailSearchService({
+      store: createStore(rows),
+      adapterFactory: factoryFor({ a: recording }),
+      correlationId: CORRELATION_ID,
+      timeoutMs: 50,
+    });
+    await mail.getEmailFromMailbox({ mailboxId: 'a', messageId: 'a1', idType: 'immutable' });
+    await mail.getEmailFromMailbox({ mailboxId: 'a', messageId: 'a1' });
+    await mail.getThreadFromMailbox({ mailboxId: 'a', threadId: 't1', idType: 'immutable' });
+    await mail.getThreadFromMailbox({ mailboxId: 'a', threadId: 't1' });
+    expect(seen).toEqual([
+      { includeBody: true, idType: 'immutable' },
+      { includeBody: true },
+      { idType: 'immutable' },
+      // Without idType the adapter is called exactly as before: no options.
+      undefined,
+    ]);
+  });
+
   it('returns the thread of a single mailbox', async () => {
     const store = createStore(rows);
     await expect(

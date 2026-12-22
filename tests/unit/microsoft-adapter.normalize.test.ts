@@ -123,6 +123,10 @@ describe('Microsoft message normalization', () => {
       body: { contentType: 'html', content: '<p>Hello from <strong>Graph</strong></p>' },
     });
     const { fetchImpl, calls } = createFakeFetch((url) => {
+      // The message has files, so a body read also lists them.
+      if (url.pathname === '/v1.0/me/messages/message-1/attachments') {
+        return jsonResponse(200, { value: [] });
+      }
       expect(url.pathname).toBe('/v1.0/me/messages/message-1');
       expect(url.searchParams.get('$select')).toContain('body,uniqueBody');
       return jsonResponse(200, fixture);
@@ -152,6 +156,7 @@ describe('Microsoft message normalization', () => {
       isRead: false,
       isDraft: false,
       hasAttachments: true,
+      attachments: [],
       folderIds: ['inbox-folder-id'],
       labelIds: ['Customer', 'Important'],
       references: [],
@@ -169,7 +174,7 @@ describe('Microsoft message normalization', () => {
         expect(url.pathname).toBe('/v1.0/me/mailFolders/inbox/messages');
         expect(url.searchParams.get('$top')).toBe('100');
         expect(url.searchParams.get('$filter')).toBe(
-          "from/emailAddress/address eq 'alice@example.com'",
+          "receivedDateTime ge 1900-01-01T00:00:00Z and from/emailAddress/address eq 'alice@example.com'",
         );
         expect(url.searchParams.get('$orderby')).toBe('receivedDateTime desc');
         expect(url.searchParams.get('$select')?.split(',')).not.toContain('body');

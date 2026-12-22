@@ -11,7 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -b tsconfig.json --pretty false",
     "lint": "eslint src",
-    "test": "vitest run --root ../.. tests/unit/gmail-adapter.query.test.ts tests/unit/gmail-adapter.normalize.test.ts tests/unit/gmail-adapter.mime.test.ts tests/unit/gmail-adapter.drafts.test.ts tests/unit/gmail-adapter.send-as.test.ts"
+    "test": "vitest run --root ../.. tests/unit/gmail-adapter.query.test.ts tests/unit/gmail-adapter.normalize.test.ts tests/unit/gmail-adapter.mime.test.ts tests/unit/gmail-adapter.drafts.test.ts tests/unit/gmail-adapter.send-as.test.ts tests/unit/gmail-adapter.attachments.test.ts tests/unit/inbox-changes.test.ts"
   },
   "dependencies": {
     "@yempik/core": "workspace:*"

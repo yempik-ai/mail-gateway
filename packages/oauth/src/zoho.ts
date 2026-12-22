@@ -1,3 +1,10 @@
+import {
+  bookkeepingWithinDeadline,
+  tokenRequestFailure,
+  tokenRequestSignal,
+  withinDeadline,
+  type AccessTokenOptions,
+} from './token-request.js';
 import { GatewayError, ZOHO_REGION_HOSTS, type ZohoRegion } from '@yempik/core';
 import { decryptToken, encryptToken, type TokenKeyring } from '@yempik/security';
 import { createOAuthState, DEFAULT_STATE_TTL_MS, verifyOAuthState } from './state.js';
@@ -55,7 +62,11 @@ export interface ZohoAccessToken {
 export interface ZohoOAuthService {
   authorizationUrl(mailboxId: string, correlationId: string): Promise<string>;
   handleCallback(params: ZohoCallbackParams, correlationId: string): Promise<ZohoConnectionResult>;
-  getAccessToken(mailboxId: string, correlationId: string): Promise<ZohoAccessToken>;
+  getAccessToken(
+    mailboxId: string,
+    correlationId: string,
+    options?: AccessTokenOptions,
+  ): Promise<ZohoAccessToken>;
 }
 
 interface ZohoAccountEntry {
@@ -141,6 +152,7 @@ export function createZohoOAuthService(options: ZohoOAuthServiceOptions): ZohoOA
   async function exchangeToken(
     body: URLSearchParams,
     correlationId: string,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     let response: Response;
     try {
@@ -148,13 +160,10 @@ export function createZohoOAuthService(options: ZohoOAuthServiceOptions): ZohoOA
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
+        ...tokenRequestSignal(signal),
       });
     } catch (error) {
-      throw new GatewayError('PROVIDER_UNAVAILABLE', 'Zoho token endpoint is unreachable', {
-        retryable: true,
-        correlationId,
-        cause: error,
-      });
+      throw tokenRequestFailure('Zoho', error, correlationId, signal !== undefined);
     }
 
     const payload = await readJson(response);
@@ -291,12 +300,20 @@ export function createZohoOAuthService(options: ZohoOAuthServiceOptions): ZohoOA
       return { mailboxId: mailbox.id, emailAddress: actualAddress, scopes: grantedScopes };
     },
 
-    async getAccessToken(mailboxId, correlationId) {
-      const mailbox = await requireZohoMailbox(mailboxId, correlationId);
-      const encrypted = await store.getActiveRefreshToken(
-        mailbox.id,
-        'zoho',
-        ZOHO_REFRESH_TOKEN_KIND,
+    async getAccessToken(mailboxId, correlationId, options) {
+      // Under a deadline (the cron path) no store call may outlast it.
+      const signal = options?.signal;
+      const mailbox = await withinDeadline(
+        requireZohoMailbox(mailboxId, correlationId),
+        signal,
+        'Zoho',
+        correlationId,
+      );
+      const encrypted = await withinDeadline(
+        store.getActiveRefreshToken(mailbox.id, 'zoho', ZOHO_REFRESH_TOKEN_KIND),
+        signal,
+        'Zoho',
+        correlationId,
       );
       if (!encrypted) {
         throw new GatewayError('AUTH_REQUIRED', `Mailbox ${mailboxId} is not connected`, {
@@ -317,10 +334,16 @@ export function createZohoOAuthService(options: ZohoOAuthServiceOptions): ZohoOA
             client_secret: clientSecret,
           }),
           correlationId,
+          signal,
         );
       } catch (error) {
         if (error instanceof GatewayError && error.code === 'TOKEN_REVOKED') {
-          await store.markConnectionRevoked(mailbox.id, 'zoho');
+          await withinDeadline(
+            store.markConnectionRevoked(mailbox.id, 'zoho'),
+            signal,
+            'Zoho',
+            correlationId,
+          );
         }
         throw error;
       }
@@ -336,7 +359,14 @@ export function createZohoOAuthService(options: ZohoOAuthServiceOptions): ZohoOA
         typeof tokenPayload.expires_in === 'number' && tokenPayload.expires_in > 0
           ? tokenPayload.expires_in
           : 3600;
-      await store.markTokenRefreshed(mailbox.id);
+      await bookkeepingWithinDeadline(
+        signal === undefined
+          ? store.markTokenRefreshed(mailbox.id)
+          : store.markTokenRefreshed(mailbox.id, { bounded: true }),
+        signal,
+        'Zoho',
+        correlationId,
+      );
       return { accessToken, expiresAt: new Date(Date.now() + expiresInSeconds * 1000) };
     },
   };
